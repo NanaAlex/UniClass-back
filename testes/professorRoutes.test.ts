@@ -14,6 +14,7 @@ const falsos = vi.hoisted(() => {
     "solicitarAlteracaoFormulario", "listarSolicitacoesFormulario",
     "solicitarAlteracaoHorario", "listarSolicitacoesHorario",
     "verPreviaHorario", "verHorarioDefinitivo", "listarEstruturasDoProfessor",
+    "verPerfil", "atualizarTelefone", "verFoto", "atualizarFoto", "removerFoto",
   ];
   const fns: Record<string, any> = Object.fromEntries(nomes.map((nome) => [nome, vi.fn()]));
   // Pega só alguns dos falsos, para montar o módulo de cada controller
@@ -34,6 +35,11 @@ vi.mock("../src/controllers/solicitacaoController", () =>
 vi.mock("../src/controllers/horarioController", () =>
   falsos.escolher(["verPreviaHorario", "verHorarioDefinitivo", "listarEstruturasDoProfessor"])
 );
+// receberFoto (multer) e um middleware, nao um controller: aqui so deixa a requisicao seguir
+vi.mock("../src/controllers/perfilController", () => ({
+  ...falsos.escolher(["verPerfil", "atualizarTelefone", "verFoto", "atualizarFoto", "removerFoto"]),
+  receberFoto: (_req: any, _res: any, proximo: any) => proximo(),
+}));
 
 // Banco falso (o middleware de sessão de verdade vai usá-lo)
 vi.mock("../src/database/connection", () => ({
@@ -104,6 +110,12 @@ const ROTAS = [
   ["post", "/professor/formularios/5/resposta", "enviarResposta", { idFormulario: "5" }],
   ["post", "/professor/formularios/5/solicitacoes", "solicitarAlteracaoFormulario", { idFormulario: "5" }],
   ["post", "/professor/horario/solicitacoes", "solicitarAlteracaoHorario", {}],
+  // perfil (telefone e foto)
+  ["get", "/professor/perfil", "verPerfil", {}],
+  ["put", "/professor/perfil", "atualizarTelefone", {}],
+  ["get", "/professor/perfil/foto", "verFoto", {}],
+  ["put", "/professor/perfil/foto", "atualizarFoto", {}],
+  ["delete", "/professor/perfil/foto", "removerFoto", {}],
 ] as const;
 
 // As quatro rotas que têm o número do formulário na URL (:idFormulario)

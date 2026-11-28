@@ -16,6 +16,7 @@ const falsos = vi.hoisted(() => {
     "convidarProfessores",
     "listarProfessores", "dadosProfessor", "verRespostaProfessor", "verHorarioProfessor",
     "listarSolicitacoesProfessor", "verSolicitacaoFormulario", "decidirSolicitacaoFormulario", "alterarStatusConta",
+    "fotoProfessor",
     "adicionarTurma", "alterarTurnoTurma", "retirarTurma",
     "listarMaterias", "criarMateria", "editarMateria", "excluirMateria",
     "listarFormulariosDoAdmin", "lancarFormulario", "editarDatasFormulario",
@@ -41,6 +42,7 @@ vi.mock("../src/controllers/gestaoProfessorController", () =>
   falsos.escolher([
     "listarProfessores", "dadosProfessor", "verRespostaProfessor", "verHorarioProfessor",
     "listarSolicitacoesProfessor", "verSolicitacaoFormulario", "decidirSolicitacaoFormulario", "alterarStatusConta",
+    "fotoProfessor",
   ])
 );
 vi.mock("../src/controllers/turmaController", () =>
@@ -129,6 +131,7 @@ const ROTAS = [
   // gestão de professores
   ["get", "/admin/professores", "listarProfessores", {}],
   ["get", "/admin/professores/4", "dadosProfessor", { idProfessor: "4" }],
+  ["get", "/admin/professores/4/foto", "fotoProfessor", { idProfessor: "4" }],
   ["get", "/admin/professores/4/formularios/9/resposta", "verRespostaProfessor", { idProfessor: "4", idFormulario: "9" }],
   ["get", "/admin/professores/4/horario", "verHorarioProfessor", { idProfessor: "4" }],
   ["get", "/admin/professores/4/solicitacoes", "listarSolicitacoesProfessor", { idProfessor: "4" }],
