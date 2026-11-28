@@ -28,6 +28,7 @@
     "@types/node": "^22.20.7",
     "@types/nodemailer": "^8.0.2",
     "@types/supertest": "^7.2.1",
+    "@vitest/coverage-v8": "^5.1.2",
     "nodemon": "^3.1.0",
     "supertest": "^7.3.2",
     "ts-node": "^10.9.2",
