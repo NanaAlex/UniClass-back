@@ -1,0 +1,34 @@
+# ===== Roda os testes automaticamente =====
+# Não faz deploy: só confere se o código compila e se os testes passam.
+name: Testes
+
+# Quando roda: em todo pull request e em todo push na branch dev
+on:
+  pull_request:
+  push:
+    branches: [dev]
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    steps:
+      # Baixa o código do repositório
+      - uses: actions/checkout@v4
+
+      # Instala o Node 22, o mesmo do deploy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Instala as dependências do projeto
+      - name: Instalar dependências
+        run: npm ci
+
+      # Confere se o TypeScript compila
+      - name: Compilar
+        run: npm run build
+
+      # Roda os testes (Vitest)
+      - name: Rodar testes
+        run: npm test
