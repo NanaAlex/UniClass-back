@@ -515,6 +515,14 @@ export async function decidirSolicitacaoFormulario(req: Request, resposta: Respo
         }
 
         const aprovada = decisao === 'APROVADA';
+        // Mensagem ao professor: a resposta do admin ou, sem texto, a padrao. Vai tambem na resposta da API,
+        // para a tela mostrar o mesmo texto antes e depois de recarregar
+        const mensagem = textoResposta !== ''
+            ? textoResposta
+            : aprovada
+                ? `Sua solicitação de alteração do formulário "${solicitacao.nome_formulario}" foi aprovada. Você já pode reenviar a resposta.`
+                : `Sua solicitação de alteração do formulário "${solicitacao.nome_formulario}" foi recusada.`;
+
         const conexao  = await pool.getConnection();
 
         try {
@@ -539,12 +547,6 @@ export async function decidirSolicitacaoFormulario(req: Request, resposta: Respo
                     [solicitacao.id_resposta]
                 );
             }
-
-            const mensagem = textoResposta !== ''
-                ? textoResposta
-                : aprovada
-                    ? `Sua solicitação de alteração do formulário "${solicitacao.nome_formulario}" foi aprovada. Você já pode reenviar a resposta.`
-                    : `Sua solicitação de alteração do formulário "${solicitacao.nome_formulario}" foi recusada.`;
 
             await conexao.query(
                 `INSERT INTO notificacao (id_destinatario, tipo, titulo, mensagem, data_envio, tipo_referencia, id_referencia)
@@ -572,7 +574,7 @@ export async function decidirSolicitacaoFormulario(req: Request, resposta: Respo
             conexao.release();
         }
 
-        return resposta.json({ message: aprovada ? 'Solicitação aprovada' : 'Solicitação recusada' });
+        return resposta.json({ message: aprovada ? 'Solicitação aprovada' : 'Solicitação recusada', resposta: mensagem.slice(0, 500) });
     } catch (error) {
         console.error('Erro ao decidir solicitação:', error);
         return resposta.status(500).json({ error: 'Erro interno ao registrar a decisão' });
