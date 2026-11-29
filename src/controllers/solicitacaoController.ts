@@ -155,7 +155,8 @@ export async function solicitarAlteracaoHorario(req: Request, resposta: Response
     const [pendentes]: any = await pool.query(
       `SELECT id_solicitacao
          FROM solicitacao_alteracao_horario
-        WHERE id_professor = ? AND id_geracao = ? AND id_aula <=> ? AND status = 'PENDENTE'`,
+        WHERE id_professor = ? AND id_geracao = ? AND id_aula <=> ? AND status = 'PENDENTE'
+          AND data_leitura IS NULL`, // depois de lido (RF 9.5), o professor pode pedir de novo
       [id, idGeracao, aulaInformada]
     );
     if (pendentes.length > 0) {
@@ -193,7 +194,7 @@ export async function listarSolicitacoesHorario(req: Request, resposta: Response
               (SELECT COALESCE(SUM(b2.qtd_aulas), 0) FROM bloco_aula b2
                 WHERE b2.id_admin = b.id_admin AND b2.turno = b.turno AND b2.ordem < b.ordem)
                 + sl.numero_aula AS posicao,
-              sh.motivo, sh.status, sh.data_envio
+              sh.motivo, sh.status, sh.data_envio, sh.data_leitura, sh.resposta
          FROM solicitacao_alteracao_horario sh
          JOIN geracao_horario g   ON g.id_geracao     = sh.id_geracao
          JOIN semestre s          ON s.id_semestre    = g.id_semestre
@@ -224,6 +225,8 @@ export async function listarSolicitacoesHorario(req: Request, resposta: Response
       motivo:    linha.motivo,
       status:    linha.status,
       dataEnvio: linha.data_envio,
+      dataLeitura: linha.data_leitura, // RF 9.5: quando o admin leu (null = ainda nao lido)
+      resposta:    linha.resposta,
     }));
 
     return resposta.json({ solicitacoes });

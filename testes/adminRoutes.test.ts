@@ -16,7 +16,7 @@ const falsos = vi.hoisted(() => {
     "convidarProfessores",
     "listarProfessores", "dadosProfessor", "verRespostaProfessor", "verHorarioProfessor",
     "listarSolicitacoesProfessor", "verSolicitacaoFormulario", "decidirSolicitacaoFormulario", "alterarStatusConta",
-    "fotoProfessor",
+    "fotoProfessor", "marcarSolicitacaoHorarioComoLida",
     "adicionarTurma", "alterarTurnoTurma", "retirarTurma",
     "listarMaterias", "criarMateria", "editarMateria", "excluirMateria",
     "listarFormulariosDoAdmin", "lancarFormulario", "editarDatasFormulario",
@@ -42,7 +42,7 @@ vi.mock("../src/controllers/gestaoProfessorController", () =>
   falsos.escolher([
     "listarProfessores", "dadosProfessor", "verRespostaProfessor", "verHorarioProfessor",
     "listarSolicitacoesProfessor", "verSolicitacaoFormulario", "decidirSolicitacaoFormulario", "alterarStatusConta",
-    "fotoProfessor",
+    "fotoProfessor", "marcarSolicitacaoHorarioComoLida",
   ])
 );
 vi.mock("../src/controllers/turmaController", () =>
@@ -140,6 +140,8 @@ const ROTAS = [
   // solicitações de alteração do formulário
   ["get", "/admin/solicitacoes/formulario/5", "verSolicitacaoFormulario", { idSolicitacao: "5" }],
   ["put", "/admin/solicitacoes/formulario/5", "decidirSolicitacaoFormulario", { idSolicitacao: "5" }],
+  // pedido de alteração do horário: marcar como lido (RF 9.5)
+  ["put", "/admin/solicitacoes/horario/5/lida", "marcarSolicitacaoHorarioComoLida", { idSolicitacao: "5" }],
   // turmas do semestre
   ["post", "/admin/semestres/3/turmas", "adicionarTurma", { idSemestre: "3" }],
   ["put", "/admin/turmas/6", "alterarTurnoTurma", { idTurma: "6" }],
