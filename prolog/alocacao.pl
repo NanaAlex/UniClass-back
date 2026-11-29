@@ -54,7 +54,7 @@
 % não há parâmetro administrativo que a altere (CA-48, CA-72).
 % ---------------------------------------------------------------------------
 
-versao_motor('staggy-clpfd-2.7.0').
+versao_motor('staggy-clpfd-2.8.0').
 schema_snapshot('staggy.snapshot.v1').
 schema_resultado('staggy.resultado.v1').
 versao_chave('staggy.chave.v1').
@@ -183,7 +183,11 @@ limpar_estado :-
     forall(member(F, [staggy_nos, staggy_retrocessos, staggy_podas_limite,
                       staggy_podas_cobertura, staggy_podas_escassez, staggy_podas_colocacao,
                       staggy_solucoes, staggy_decisoes]),
-           flag(F, _, 0)).
+           flag(F, _, 0)),
+    % cache da checagem de colocação: só desta execução (CA-240)
+    (   nb_current(staggy_memo_col, Trie0), is_trie(Trie0) -> trie_destroy(Trie0) ; true ),
+    trie_new(Trie),
+    nb_setval(staggy_memo_col, Trie).
 
 decorrido_ms(Ms) :-
     nb_getval(staggy_t0, T0),
@@ -1016,8 +1020,13 @@ ws_dt_g(G, Acc, [DT-G|Acc]) :-
 % Prechecagens conclusivas (INVIAVEL_COMPROVADA sem busca) — RN-13, RN-24
 % ---------------------------------------------------------------------------
 
-diag_inviavel(Codigo, Mensagem, Entidades,
-              _{categoria:inviabilidade, codigo:Codigo, severidade:erro, etapa:prechecagem,
+% Diagnóstico de inviabilidade comprovada; a etapa é a fase real da prova:
+% prechecagem, propagacao ou busca (CA-229).
+diag_inviavel(Codigo, Mensagem, Entidades, D) :-
+    diag_inviavel(Codigo, Mensagem, Entidades, prechecagem, D).
+
+diag_inviavel(Codigo, Mensagem, Entidades, Etapa,
+              _{categoria:inviabilidade, codigo:Codigo, severidade:erro, etapa:Etapa,
                 mensagem:Mensagem, entidades:Entidades, natureza_evidencia:comprovada}).
 
 prechecar(modelo(Obs, Profs, _, Posicoes, _, _), Diags) :-
@@ -1025,11 +1034,12 @@ prechecar(modelo(Obs, Profs, _, Posicoes, _, _), Diags) :-
     findall(D, inviab_capacidade_turma(Obs, Posicoes, D), D2),
     findall(D, inviab_professor(Profs, D), D3),
     findall(D, inviab_carga_forcada(Obs, D), D4),
+    findall(D, inviab_coordenadas_forcadas(Obs, D), D6),
     (   D1 == [], D3 == []
     ->  cobertura_raiz(Obs, Profs, D5)
     ;   D5 = []
     ),
-    append([D1, D2, D3, D4, D5], Diags).
+    append([D1, D2, D3, D4, D6, D5], Diags).
 
 inviab_obrigacao(Obs, D) :-
     member(ob(_, T, Disc, R, [], _, Forcado), Obs),
@@ -1052,12 +1062,20 @@ inviab_capacidade_turma(Obs, Posicoes, D) :-
     i_turma(T, _, _, _),
     aggregate_all(sum(R), member(ob(_, T, _, R, _, _, _), Obs), Exigidos),
     aggregate_all(count, member(pos(T, _, _, _), Posicoes), Livres),
-    Exigidos > Livres,
     i_k(K),
     Aulas is Exigidos * K,
-    format(atom(M), 'A turma exige ~w blocos (~w aulas) e dispõe de ~w blocos no turno (RN-13, CA-17)',
-           [Exigidos, Aulas, Livres]),
-    diag_inviavel('CAPACIDADE_TURMA_INSUFICIENTE', M, _{turma_id:T, blocos_exigidos:Exigidos, blocos_disponiveis:Livres}, D).
+    (   Exigidos > Livres
+    ->  format(atom(M), 'A turma exige ~w blocos (~w aulas) e dispõe de ~w blocos no turno (RN-13, CA-17)',
+               [Exigidos, Aulas, Livres]),
+        diag_inviavel('CAPACIDADE_TURMA_INSUFICIENTE', M, _{turma_id:T, blocos_exigidos:Exigidos, blocos_disponiveis:Livres}, D)
+    ;   % RN-83: posição sem nenhuma alternativa legal (nenhuma W ligada) fica
+        % necessariamente vaga; a demanda precisa caber nas posições restantes
+        aggregate_all(count, ( member(pos(T, _, _, L), Posicoes), L \== [] ), Ligadas),
+        Exigidos > Ligadas,
+        format(atom(M), 'A turma exige ~w blocos (~w aulas), mas só ~w das suas posições têm algum professor elegível disponível (RN-13, RN-83)',
+               [Exigidos, Aulas, Ligadas]),
+        diag_inviavel('POSICOES_COM_DOCENTE_INSUFICIENTES', M, _{turma_id:T, blocos_exigidos:Exigidos, posicoes_com_docente:Ligadas}, D)
+    ).
 
 inviab_professor(Profs, D) :-
     member(pr(P, _, _, [], _), Profs),
@@ -1065,14 +1083,49 @@ inviab_professor(Profs, D) :-
                   'Professor participante não tem nenhuma obrigação possível; o mínimo de uma disciplina é inatingível (RN-20, CA-32)',
                   _{professor_id:P}, D).
 
+% Obrigações que só P pode assumir: fixação/trava (forcado(P)) ou candidato
+% único (Σ_p Y(o,p) = 1 com um só Y). A soma delas não pode passar do teto de
+% 40 aulas (RN-20, RN-83, CA-106, CA-222).
 inviab_carga_forcada(Obs, D) :-
     i_prof(P, _),
-    aggregate_all(sum(R), member(ob(_, _, _, R, _, _, forcado(P)), Obs), Blocos),
+    aggregate_all(sum(R), member(ob(_, _, _, R, _, _, forcado(P)), Obs), BlocosFix),
+    aggregate_all(sum(R), member(ob(_, _, _, R, [tp(P, _, _, _, _)], _, livre), Obs), BlocosUnico),
+    Blocos is BlocosFix + BlocosUnico,
     i_k(K), teto_aulas(Teto),
     Aulas is Blocos * K,
     Aulas > Teto,
-    format(atom(M), 'Fixações e travas exigem ~w aulas do professor, acima do teto de ~w (CA-106)', [Aulas, Teto]),
-    diag_inviavel('CARGA_FIXADA_EXCEDE_TETO', M, _{professor_id:P, aulas:Aulas}, D).
+    (   BlocosUnico =:= 0
+    ->  format(atom(M), 'Fixações e travas exigem ~w aulas do professor, acima do teto de ~w (CA-106)', [Aulas, Teto]),
+        diag_inviavel('CARGA_FIXADA_EXCEDE_TETO', M, _{professor_id:P, aulas:Aulas}, D)
+    ;   format(atom(M), 'As obrigações que só este professor pode assumir (candidato único, fixação ou trava) exigem ~w aulas, acima do teto de ~w aulas (RN-20, RN-83, CA-222)', [Aulas, Teto]),
+        diag_inviavel('CARGA_OBRIGATORIA_EXCEDE_TETO', M, _{professor_id:P, aulas:Aulas, teto_aulas:Teto, unidade:aulas}, D)
+    ).
+
+% RN-83, ET-21: os blocos das obrigações que só P pode assumir ocupam
+% coordenadas distintas de P (P não está em duas turmas na mesma coordenada e
+% a turma tem uma aula por posição); faltando coordenadas, não há grade.
+inviab_coordenadas_forcadas(Obs, D) :-
+    i_prof(P, _),
+    findall(R-Cis,
+            ( member(ob(_, _, _, R, Tps, _, F), Obs),
+              (   F = forcado(P) -> true ; F == livre, Tps = [tp(P, _, _, _, _)] ),
+              memberchk(tp(P, _, Ws, _, _), Tps),
+              findall(Ci, member(w(Ci, _, _, _, _), Ws), Cis) ),
+            Pares),
+    Pares \== [],
+    pairs_keys(Pares, Rs),
+    sum_list(Rs, Blocos),
+    pairs_values(Pares, Listas),
+    append(Listas, Todas),
+    sort(Todas, Coords),
+    length(Coords, NC),
+    Blocos > NC,
+    i_k(K),
+    Aulas is Blocos * K,
+    format(atom(M), 'As obrigações que só este professor pode assumir exigem ~w blocos (~w aulas) em coordenadas distintas, mas ele só tem ~w coordenadas utilizáveis nessas turmas (RN-21, RN-83)',
+           [Blocos, Aulas, NC]),
+    diag_inviavel('COORDENADAS_DOCENTES_INSUFICIENTES', M,
+                  _{professor_id:P, blocos_exigidos:Blocos, aulas:Aulas, coordenadas_disponiveis:NC}, D).
 
 % Hall: cada participante precisa de uma obrigação distinta (cada obrigação
 % tem um único responsável). Sem emparelhamento que cubra todos, não há grade.
@@ -1148,7 +1201,57 @@ postar_restricoes(modelo(Obs, Profs, C, Posicoes, _, WsPorDT)) :-
     postar_capacidade_turma_dt(Obs, Posicoes),
     postar_capacidade_professor_dt(Profs),
     postar_contagem_coordenadas(Obs, Posicoes, WsPorDT),
-    aplicar_travas_ocupacao(Obs).
+    aplicar_travas_ocupacao(Obs),
+    postar_carga_docente(Obs, Profs).
+
+% Restrições redundantes da carga docente (ET-20, ET-21, RN-84), implicadas
+% pelas existentes e sem nenhuma proibição nova:
+%   NB_p = Σ_o r(o)·Y(o,p)          (Σ_g N(o,p,g) = r(o)·Y(o,p) e NB_p = Σ N)
+%   NB_p ≤ |coordenadas permitidas de p|  (ET-21)
+%   Σ_p NB_p = Σ_o r(o)             (Σ_p Y(o,p) = 1)
+% Coordenadas permitidas: as coordenadas distintas com ao menos uma W de p, em
+% qualquer turma e disciplina compatível. Cada coordenada conta uma vez
+% (CA-223), e uma vaga travada de uma turma só remove as W daquela turma
+% (CA-224); o teto vale porque Σ W(p,c) ≤ 1 por coordenada (conflito docente).
+% A terceira, com os tetos K·NB_p ≤ 40 de postar_prof (em blocos: ⌊40/K⌋,
+% CA-225), acusa na postagem a demanda acima da soma dos tetos. Um canal
+% dinâmico NB_p = Σ_c B(p,c) também é válido, mas custou de 15% a 30% de nós/s
+% sem ganho de prova no A/B de 60 s; fica o teto estático. Variáveis colhidas
+% com foldl, pois findall copiaria as variáveis CLP(FD).
+postar_carga_docente(Obs, Profs) :-
+    maplist(carga_docente(Obs), Profs),
+    maplist(nb_do_prof, Profs, NBs),
+    aggregate_all(sum(R), member(ob(_, _, _, R, _, _, _), Obs), Total),
+    sum(NBs, #=, Total).
+
+nb_do_prof(pr(_, NB, _, _, _), NB).
+
+carga_docente(Obs, pr(P, NB, _, _, _)) :-
+    foldl(ry_do_prof(P), Obs, [], RYs),
+    (   RYs == []
+    ->  true
+    ;   pairs_keys_values(RYs, Rs, Ys),
+        scalar_product(Rs, Ys, #=, NB),
+        foldl(cw_do_prof(P), Obs, [], CWs0),
+        keysort(CWs0, CWs),
+        group_pairs_by_key(CWs, PorCoord),
+        length(PorCoord, NCoords),
+        NB #=< NCoords
+    ).
+
+ry_do_prof(P, ob(_, _, _, R, Tps, _, _), Acc0, Acc) :-
+    (   memberchk(tp(P, Y, _, _, _), Tps)
+    ->  Acc = [R-Y|Acc0]
+    ;   Acc = Acc0
+    ).
+
+cw_do_prof(P, ob(_, _, _, _, Tps, _, _), Acc0, Acc) :-
+    (   memberchk(tp(P, _, Ws, _, _), Tps)
+    ->  foldl(cw_par, Ws, Acc0, Acc)
+    ;   Acc = Acc0
+    ).
+
+cw_par(w(Ci, W, _, _, _), Acc, [Ci-W|Acc]).
 
 % Contagem por coordenada (redundante, implicada pelas restrições de posição):
 % X_c = aulas na coordenada c em todas as turmas ≤ min(professores que podem
@@ -1351,6 +1454,7 @@ buscar(M, Modo) :-
         extra_cobertura(SemObrigacao, Incs, Extra),
         LB is LB0 + Extra,
         verificar_limite_inferior(C, LB),
+        limite_lagrangiano(Modo, Obs, Incs, SemObrigacao, LB0, LB, C),
         verificar_cobertura(SemObrigacao, Incs),
         rastrear(Escolha),
         ramificar(Escolha, WsPorDT),
@@ -1372,25 +1476,115 @@ colocar_dt(_-Gs) :-
 ws_do_grupo(g(_, _, _, WVs), Acc, Ws) :-
     append(WVs, Acc, Ws).
 
-% Verificação incremental (só testa, não deixa ligações): o dia/turno cuja
-% contagem acabou de ser fixada ainda admite colocar os blocos comprometidos?
-% Rotula apenas as W de grupos com blocos comprometidos (inf N > 0); as
-% demais podem ficar em 0. Poda sólida: sem colocação ali, nenhuma
-% completação existe.
-checar_dt(WsPorDT, DT) :-
-    memberchk(DT-Gs, WsPorDT),
-    foldl(ws_comprometidas, Gs, [], Ws),
-    (   \+ \+ once(labeling([ff], Ws))
+% Verificação incremental (aditivo v2.8: ET-23, RN-86, CA-237 a CA-242): o
+% dia/turno cuja contagem acabou de ser fixada ainda admite colocar os blocos
+% comprometidos? Em vez de rotular as W no armazém principal (onde a resposta
+% depende também de C, do limite superior e dos níveis 2–4, o que tornou
+% insegura a memoização por chave simples medida na auditoria), resolve um
+% problema separado, com variáveis novas: cada grupo comprometido (turma T,
+% professor P) coloca exatamente inf(N) blocos entre as coordenadas ainda
+% possíveis (W ≠ 0), incluindo as já fixadas em 1, com no máximo uma aula por
+% posição da turma e um bloco por coordenada do professor. É condição
+% necessária: toda completação do nó coloca ao menos inf(N) blocos de cada
+% grupo com essas mesmas restrições, e qualquer subconjunto que contenha as
+% fixadas também serve; logo a checagem nunca rejeita estado viável (CA-239).
+% Pode aceitar mais que a checagem exata; a colocação exata continua na folha
+% (colocar/1). A resposta é função só do estado k(T,P,Need,Possíveis,Fixadas)
+% dos grupos comprometidos do dia/turno, que é a chave completa da memoização
+% (CA-238); o cache vive só nesta execução (limpar_estado/0, CA-240).
+checar_dt(_, DT) :-
+    checagem_posicional(DT, Ok),
+    (   Ok == true
     ->  true
     ;   contar(staggy_podas_colocacao),
         fail
     ).
 
-ws_comprometidas(g(_, _, N, WVs), Acc, Ws) :-
-    (   ( integer(N) -> N > 0 ; fd_inf(N, I), I > 0 )
-    ->  append(WVs, Acc, Ws)
-    ;   Ws = Acc
+checagem_posicional(DT, Ok) :-
+    b_getval(staggy_indice_pos, Indice),
+    (   memberchk(DT-GPs, Indice) -> true ; GPs = [] ),
+    foldl(estado_gp, GPs, [], Estado0),
+    msort(Estado0, Estado),
+    (   Estado == []
+    ->  Ok = true
+    ;   nb_getval(staggy_memo_col, Trie),
+        (   trie_lookup(Trie, DT-Estado, Ok0)
+        ->  Ok = Ok0
+        ;   ( colocacao_posicional(Estado) -> Ok = true ; Ok = false ),
+            trie_insert(Trie, DT-Estado, Ok)
+        )
     ).
+
+estado_gp(gp(T, P, N, CWs), Acc0, Acc) :-
+    (   integer(N) -> Need = N ; fd_inf(N, Need) ),
+    (   Need > 0
+    ->  cis_estado(CWs, [], Poss0, [], Fix0),
+        msort(Poss0, Poss),
+        msort(Fix0, Fix),
+        Acc = [k(T, P, Need, Poss, Fix)|Acc0]
+    ;   Acc = Acc0
+    ).
+
+cis_estado([], P, P, F, F).
+cis_estado([Ci-W|CWs], P0, P, F0, F) :-
+    (   W == 0 -> P1 = P0, F1 = F0
+    ;   W == 1 -> P1 = [Ci|P0], F1 = [Ci|F0]
+    ;   P1 = [Ci|P0], F1 = F0
+    ),
+    cis_estado(CWs, P1, P, F1, F).
+
+colocacao_posicional(Estado) :-
+    \+ \+ colocacao_posicional_(Estado).
+
+colocacao_posicional_(Estado) :-
+    foldl(grupo_posicional, Estado, [], Itens),
+    maplist(item_turma, Itens, PT0), keysort(PT0, PT), group_pairs_by_key(PT, GT),
+    pairs_values(GT, LT), maplist(no_maximo_um_lista, LT),
+    maplist(item_prof, Itens, PP0), keysort(PP0, PP), group_pairs_by_key(PP, GP),
+    pairs_values(GP, LP), maplist(no_maximo_um_lista, LP),
+    maplist(item_var, Itens, Bs),
+    once(labeling([ff], Bs)).
+
+grupo_posicional(k(T, P, Need, Poss, Fix), Acc0, Acc) :-
+    length(Poss, L),
+    length(Bs, L),
+    Bs ins 0..1,
+    sum(Bs, #=, Need),
+    foldl(item_grupo(T, P, Fix), Poss, Bs, Acc0, Acc).
+
+item_grupo(T, P, Fix, Ci, B, Acc, [i(T, P, Ci, B)|Acc]) :-
+    (   memberchk(Ci, Fix) -> B = 1 ; true ).
+
+item_turma(i(T, _, Ci, B), (T-Ci)-B).
+item_prof(i(_, P, Ci, B), (P-Ci)-B).
+item_var(i(_, _, _, B), B).
+
+no_maximo_um_lista([_]) :- !.
+no_maximo_um_lista(Bs) :-
+    sum(Bs, #=<, 1).
+
+% Índice por dia/turno dos grupos com a identidade (turma, professor,
+% coordenadas): montado logo após construir_modelo, quando as W ainda são
+% variáveis distintas, e guardado com b_setval (sem cópia: as ligações e
+% domínios posteriores ficam visíveis).
+construir_indice_posicional(modelo(Obs, _, _, _, _, _)) :-
+    foldl(gp_ob, Obs, [], Pares0),
+    keysort(Pares0, Pares),
+    group_pairs_by_key(Pares, Indice),
+    b_setval(staggy_indice_pos, Indice).
+
+gp_ob(ob(_, T, _, _, Tps, _, _), Acc0, Acc) :-
+    foldl(gp_tp(T), Tps, Acc0, Acc).
+
+gp_tp(T, tp(P, _, Ws, _, Gs), Acc0, Acc) :-
+    foldl(gp_g(T, P, Ws), Gs, Acc0, Acc).
+
+gp_g(T, P, Ws, g(DT, _, N, WVs), Acc, [DT-gp(T, P, N, CWs)|Acc]) :-
+    maplist(ci_de_w(Ws), WVs, CWs).
+
+ci_de_w(Ws, W, Ci-W) :-
+    member(w(Ci, W1, _, _, _), Ws),
+    W1 == W, !.
 
 aplicar_limite_superior(custo, C) :- !,
     nb_getval(staggy_ub, UB),
@@ -1401,6 +1595,8 @@ aplicar_limite_superior(custo, C) :- !,
 aplicar_limite_superior(_, _).
 
 analisar(Obs, Analise) :-
+    carga_comprometida(Obs, Comp),
+    b_setval(staggy_comprometida, Comp),
     analisar_obs(Obs, 0, Fixo, [], Incs),
     (   Incs == []
     ->  Analise = completo
@@ -1414,13 +1610,13 @@ analisar_obs([Ob|Obs], F0, F, Acc0, Acc) :-
     Ob = ob(Oi, T, D, R, Tps, Grau, _),
     professor_fixo(Tps, Fixo),
     (   Fixo \== none
-    ->  Fixo = tp(_, _, _, NB, Gs),
+    ->  Fixo = tp(PF, _, _, _, Gs),
         estado_grupos(Gs, 0, Uns, 0, CUns, true, Completo),
         F1 is F0 + CUns,
         (   Completo == true
         ->  Acc1 = Acc0
         ;   Rr is R - Uns,
-            capacidade_restante(NB, Livre),
+            capacidade_livre(PF, Livre),
             folga_grupos(Gs, 0, Folga),
             (   Folga >= Rr, Livre >= Rr
             ->  true
@@ -1508,9 +1704,9 @@ posicoes_restantes([g(_, _, N, WVs)|Gs], Modo, S0, S) :-
 % E(o) = Σp C(|S(o,p)|, r(o)).
 candidatos([], _, Cs, Cs, E, E, LB, LB).
 candidatos([Tp|Tps], Rr, Cs0, Cs, E0, E, LB0, LB) :-
-    Tp = tp(_, Y, _, NB, Gs),
+    Tp = tp(P, Y, _, _, Gs),
     (   Y \== 0,
-        capacidade_restante(NB, Livre),
+        capacidade_livre(P, Livre),
         Livre >= Rr,
         soma_sup(Gs, 0, Sup),
         Sup >= Rr
@@ -1528,10 +1724,38 @@ soma_sup([g(_, _, N, _)|Gs], S0, S) :-
     (   integer(N) -> S1 is S0 + N ; fd_sup(N, Sup), S1 is S0 + Sup ),
     soma_sup(Gs, S1, S).
 
-capacidade_restante(NB, Livre) :-
+% Capacidade livre do professor = teto − carga comprometida, com a carga
+% comprometida = Σ inf(N) dos seus grupos (blocos já obrigatórios em grupos
+% concretos), calculada uma vez por nó em analisar/2. inf(NB) não serve: as
+% restrições NB_p = Σ r·Y e Σ_p NB_p = Σ r (postar_carga_docente) e, nos
+% níveis 2 e 3, as de média elevam inf(NB) com blocos ainda não colocados,
+% inclusive os da própria obrigação, e a checagem de escassez podaria ramos
+% viáveis.
+capacidade_livre(P, Livre) :-
     i_cap(Cap),
-    (   integer(NB) -> Min = NB ; fd_inf(NB, Min) ),
-    Livre is Cap - Min.
+    b_getval(staggy_comprometida, Comp),
+    (   get_assoc(P, Comp, U) -> true ; U = 0 ),
+    Livre is Cap - U.
+
+carga_comprometida(Obs, Comp) :-
+    foldl(comp_ob, Obs, [], Pares0),
+    keysort(Pares0, Pares),
+    group_pairs_by_key(Pares, Grupos),
+    maplist(soma_par, Grupos, Somas),
+    list_to_assoc(Somas, Comp).
+
+comp_ob(ob(_, _, _, _, Tps, _, _), Acc0, Acc) :-
+    foldl(comp_tp, Tps, Acc0, Acc).
+
+comp_tp(tp(P, _, _, _, Gs), Acc0, Acc) :-
+    foldl(comp_g(P), Gs, Acc0, Acc).
+
+comp_g(P, g(_, _, N, _), Acc0, Acc) :-
+    (   integer(N) -> I = N ; fd_inf(N, I) ),
+    (   I > 0 -> Acc = [P-I|Acc0] ; Acc = Acc0 ).
+
+soma_par(P-Us, P-S) :-
+    sum_list(Us, S).
 
 somar_lb(inc(_, _, _, _, _, _, _, _, LBo), A0, A) :-
     A is A0 + LBo.
@@ -1613,6 +1837,277 @@ sem_atribuicao(pr(_, _, _, Ys, _)) :-
 
 pr_id(pr(P, _, _, _, _), P).
 
+% ---------------------------------------------------------------------------
+% Limite inferior lagrangiano acoplado (aditivo v2.8: ET-22, RN-85, CA-230,
+% CA-231, CA-233) — capacidades de professor e de turma e cobertura docente.
+%
+% No nó, sejam F o custo dos blocos já comprometidos (Σ inf(N)·custo) e, para
+% cada obrigação aberta o, a demanda residual r'(o) e os candidatos Cands(o)
+% (os mesmos de analisar/2). Toda completação viável x do nó respeita as
+% restrições que acoplam obrigações distintas:
+%   teto do professor               Σ x(·,p,·)  ≤ U_p  = ⌊40/K⌋ − comprometido(p)
+%   coordenadas do professor em dt  Σ x(·,p,dt) ≤ U_pd = coords(p,dt) − comprometido(p,dt)
+%   posições da turma em dt         Σ x(t,·,dt) ≤ U_td = posições(t,dt) − comprometido(t,dt)
+%   cobertura (participante u ainda sem obrigação)  Σ_o Y(o,u) ≥ 1
+% As capacidades estáticas são as das restrições redundantes já postadas
+% (postar_capacidade_turma_dt/2, limitar_professor_dt/2, NB ≤ ⌊40/K⌋); os
+% blocos comprometidos já ocupam coordenadas e posições distintas, logo os
+% residuais cabem no que sobra, e u sem obrigação só pode recebê-la entre as
+% obrigações abertas. Para quaisquer λ ≥ 0 e μ ≥ 0:
+%   custo(x) ≥ F + Σ_o [Σ (c + λ_p + λ_pd + λ_td)·x(o) − μ_{p(o)}]
+%              − Σ_k λ_k·U_k + Σ_u μ_u,
+% porque cada termo λ_k·(Σ x_k − U_k) e μ_u·(1 − Σ_o Y(o,u)) é ≤ 0.
+% Minimizando cada obrigação em separado — mantido o responsável único:
+% mínimo, sobre os candidatos, do preenchimento dos grupos de menor custo
+% modificado, com as capacidades de grupo de preencher_lb/5 — obtém-se
+% L(λ, μ) ≤ custo(x) para toda completação (dualidade fraca). O limite usado é
+% max(limite vigente, ⌈L − ε⌉): nada é somado ao limite vigente (CA-231), e ε
+% absorve o arredondamento de ponto flutuante. Poda só se o máximo > sup(C);
+% nos níveis 2–4, C = C* e empates nunca são podados (CA-232).
+%
+% Os multiplicadores são aprendidos por subgradiente projetado (passo de
+% Polyak com alvo adaptativo) e guardados entre nós: como todo (λ, μ) ≥ 0 é
+% válido em todo nó (CA-233), a ordem dos nós não afeta a correção e a busca
+% continua determinística. Aprende-se na raiz do nível 1 (100 iterações), nos
+% nós até a profundidade 3 e quando muda o limite do incumbente (nível 1) ou o
+% C fixado (níveis 2–4), com 30 iterações; nos demais nós, uma avaliação com os
+% multiplicadores guardados. No nível 1, antes do primeiro incumbente, o gatilho
+% não muda e os nós só avaliam com os multiplicadores da raiz, sem aprender:
+% aprender em cada nó atrasava a primeira grade de 3 a 7 vezes. A cobertura entra como
+% Σ_o −Y(o,u) ≤ −1: chave c(u), uso −1 por obrigação que escolhe u, U = −1.
+% ---------------------------------------------------------------------------
+
+lagr_iniciar(modelo(_, Profs, _, Posicoes, _, _)) :-
+    findall((T-DT)-1, ( member(pos(T, Ci, _, _), Posicoes), dt_de(Ci, DT) ), Uns),
+    msort(Uns, UnsOrd),
+    group_pairs_by_key(UnsOrd, GTD),
+    findall(td(T, DT)-N, ( member((T-DT)-Vs, GTD), length(Vs, N) ), CapTD),
+    findall(pd(P, DT)-N,
+            ( member(pr(P, _, _, _, Gs), Profs),
+              findall(DT0, member(g(DT0, _, _, _), Gs), DTs0), sort(DTs0, DTs),
+              member(DT, DTs),
+              aggregate_all(count, ( i_sel_bloco(P, Ci), dt_de(Ci, DT), \+ i_vaga_prof(_, P, Ci) ), N) ),
+            CapPD),
+    i_cap(Cap),
+    findall(p(P)-Cap, member(pr(P, _, _, _, _), Profs), CapP),
+    append([CapTD, CapPD, CapP], Todos),
+    list_to_assoc(Todos, Estatico),
+    nb_setval(staggy_lagr_estatico, Estatico),
+    empty_assoc(M0),
+    nb_setval(staggy_lagr_mult, M0),
+    nb_setval(staggy_lagr_sup, none),
+    b_setval(staggy_lagr_prof, 0).
+
+lagr_iteracoes_raiz(100).
+lagr_iteracoes(30).
+lagr_profundidade_aprendizado(3).
+
+% Gatilho do reaprendizado: o limite do incumbente no nível 1 (staggy_ub) ou o
+% C fixado nos níveis 2–4. fd_sup(C) do nó não serve de gatilho: cai a cada
+% decisão por propagação e dispararia o aprendizado em quase todo nó.
+limite_lagrangiano(Modo, Obs, Incs, SemObrigacao, LB0, LB, C) :-
+    b_getval(staggy_lagr_prof, P0),
+    P is P0 + 1,
+    b_setval(staggy_lagr_prof, P),
+    (   integer(C) -> Sup = C ; fd_sup(C, Sup) ),
+    nb_getval(staggy_ub, UB),
+    (   Modo == custo -> Gatilho = UB ; Gatilho = Sup ),
+    (   Sup == sup, P > 1
+    ->  true
+    ;   ( Sup == sup -> SupN = 1.0e300 ; SupN = Sup ),
+        foldl(somar_lb, Incs, 0, SomaLBo),
+        F is LB0 - SomaLBo,
+        lagr_capacidades(Obs, SemObrigacao, UA),
+        nb_getval(staggy_lagr_mult, Mult0),
+        nb_getval(staggy_lagr_sup, GatilhoAprendido),
+        lagr_profundidade_aprendizado(PI),
+        (   ( P =< PI ; GatilhoAprendido \== Gatilho )
+        ->  nb_setval(staggy_lagr_sup, Gatilho),
+            (   P =:= 1, Modo == custo, UB == inf
+            ->  lagr_iteracoes_raiz(NIt)
+            ;   lagr_iteracoes(NIt)
+            ),
+            lagr_partida_cobertura(Incs, SemObrigacao, Mult0, MultP),
+            lagr_aprender(NIt, Incs, F, UA, SupN, LB, MultP, -1.0e300, MultP, Melhor, MultM),
+            nb_setval(staggy_lagr_mult, MultM)
+        ;   lagr_avaliar(Incs, F, UA, Mult0, Melhor, _)
+        ),
+        (   lagr_inviavel(Inv), Melhor >= Inv
+        ->  LBm = Inv
+        ;   LBm is ceiling(Melhor - 1.0e-6)
+        ),
+        (   ( Sup == sup ; LBm =< Sup )
+        ->  true
+        ;   contar(staggy_podas_limite),
+            fail
+        )
+    ).
+
+% Sentinela finita (as flags padrão de ponto flutuante não aceitam inf):
+% preenchimento impossível vale lagr_inviavel; a obrigação sem candidato
+% completável torna o nó inviável, o que também poda corretamente.
+lagr_inviavel(1000000000000000).
+
+% Ponto de partida do aprendizado: os multiplicadores guardados, com μ_u = δ_u
+% para cada participante u ainda sem obrigação e ainda sem μ aprendido (o que já
+% foi aprendido não é sobrescrito), onde δ_u = min_o [c(o,u) − min_p c(o,p)] é
+% a parcela de u em extra_cobertura/3. Com λ = 0 e μ = δ, cada obrigação
+% continua com custo min_p c(o,p) (pois c(o,u) − δ_u ≥ min_p c(o,p)) e
+% L = LB0 + Σ δ_u = LB0 + Extra: o primeiro aprendizado parte do limite vigente.
+lagr_partida_cobertura(Incs, SemObrigacao, Mult0, Mult) :-
+    empty_assoc(A0),
+    foldl(deltas_inc, Incs, A0, Deltas),
+    foldl(lagr_mu_delta(Deltas), SemObrigacao, Mult0, Mult).
+
+lagr_mu_delta(Deltas, pr(U, _, _, _, _), M0, M) :-
+    (   get_assoc(c(U), M0, _)
+    ->  M = M0
+    ;   get_assoc(U, Deltas, D), D > 0
+    ->  put_assoc(c(U), M0, D, M)
+    ;   M = M0
+    ).
+
+% Subgradiente projetado; guarda o melhor (L, multiplicadores) visto. Alvo de
+% Polyak: um pouco acima do melhor limite conhecido, sem passar de sup(C) + 1.
+lagr_aprender(N, Incs, F, UA, Sup, LB, Mult0, Melhor0, MultM0, Melhor, MultM) :-
+    (   N =< 0
+    ->  Melhor = Melhor0, MultM = MultM0
+    ;   lagr_avaliar(Incs, F, UA, Mult0, L, Uso),
+        (   L > Melhor0 -> Melhor1 = L, MultM1 = Mult0 ; Melhor1 = Melhor0, MultM1 = MultM0 ),
+        (   L > Sup + 0.5
+        ->  Melhor = Melhor1, MultM = MultM1
+        ;   lagr_subgradiente(UA, Uso, Mult0, G),
+            foldl([_-Gk, S0, S]>>(S is S0 + Gk*Gk), G, 0, N2),
+            (   N2 =:= 0
+            ->  Melhor = Melhor1, MultM = MultM1
+            ;   Alvo is min(Sup + 1, max(Melhor1, LB) * 1.1 + 1),
+                Passo is max(1.0, Alvo - L) / N2,
+                foldl(lagr_atualizar(Passo), G, Mult0, Mult1),
+                N1 is N - 1,
+                lagr_aprender(N1, Incs, F, UA, Sup, LB, Mult1, Melhor1, MultM1, Melhor, MultM)
+            )
+        )
+    ).
+
+% U_k do nó: capacidade estática − comprometido; c(u) → −1 para os
+% participantes ainda sem obrigação. Chave sem U no nó não é dualizada.
+lagr_capacidades(Obs, SemObrigacao, UA) :-
+    foldl(lagr_com_ob, Obs, [], Pares0),
+    keysort(Pares0, Pares),
+    group_pairs_by_key(Pares, Grupos),
+    maplist(soma_par, Grupos, Somas),
+    list_to_assoc(Somas, Com),
+    nb_getval(staggy_lagr_estatico, Est),
+    assoc_to_list(Est, Es),
+    maplist(lagr_residual(Com), Es, Us0),
+    findall(c(U)-(-1), member(pr(U, _, _, _, _), SemObrigacao), Cs),
+    append(Us0, Cs, Us1),
+    list_to_assoc(Us1, UA).
+
+lagr_residual(Com, K-E, K-U) :-
+    (   get_assoc(K, Com, X) -> U is E - X ; U = E ).
+
+lagr_com_ob(ob(_, T, _, _, Tps, _, _), A0, A) :-
+    foldl(lagr_com_tp(T), Tps, A0, A).
+
+% Só obrigações com responsável fixado (Y = 1): exatamente as que têm o custo
+% comprometido em F e a demanda residual r'(o) = r(o) − Σ inf(N) (por Σ N = r·Y,
+% inf(N) > 0 já força Y = 1; o teste torna a prova independente da propagação).
+lagr_com_tp(T, tp(P, Y, _, _, Gs), A0, A) :-
+    (   Y == 1 -> foldl(lagr_com_g(T, P), Gs, A0, A) ; A = A0 ).
+
+lagr_com_g(T, P, g(DT, _, N, _), A0, A) :-
+    (   integer(N) -> I = N ; fd_inf(N, I) ),
+    (   I > 0 -> A = [p(P)-I, pd(P, DT)-I, td(T, DT)-I|A0] ; A = A0 ).
+
+lagr_l(K, Mult, L) :-
+    (   get_assoc(K, Mult, L) -> true ; L = 0 ).
+
+lagr_avaliar(Incs, F, UA, Mult, L, Uso) :-
+    lagr_inviavel(Inv),
+    foldl(lagr_inc(UA, Mult, Inv), Incs, F-[], S-Tomadas),
+    (   S >= Inv
+    ->  L = Inv, Uso = t
+    ;   keysort(Tomadas, TOrd),
+        group_pairs_by_key(TOrd, TG),
+        maplist(soma_par, TG, TS),
+        list_to_assoc(TS, Uso),
+        assoc_to_list(Mult, LMs),
+        foldl(lagr_const(UA), LMs, 0, Kc),
+        L is S - Kc
+    ).
+
+lagr_const(UA, K-Lam, A0, A) :-
+    (   get_assoc(K, UA, U) -> A is A0 + Lam*U ; A = A0 ).
+
+lagr_inc(UA, Mult, Inv, inc(_, _, _, T, _, Fixo, Rr, Cands, _), S0-U0, S-U) :-
+    (   Fixo == none -> Modo = total ; Modo = folga ),
+    lagr_cands(Cands, T, Rr, Modo, UA, Mult, Inv, Inv-[], V-Tom),
+    S is min(Inv, S0 + V),
+    append(Tom, U0, U).
+
+lagr_cands([], _, _, _, _, _, _, Acc, Acc).
+lagr_cands([cand(_, tp(P, _, _, _, Gs))|Cs], T, Rr, Modo, UA, Mult, Inv, V0-T0, R) :-
+    lagr_l(p(P), Mult, LP),
+    foldl(lagr_item(P, T, Modo, Mult, LP), Gs, [], Itens0),
+    msort(Itens0, Itens),
+    lagr_preencher(Itens, P, T, Rr, Inv, 0, V1, [p(P)-Rr], Tom1),
+    (   V1 < Inv, get_assoc(c(P), UA, _)
+    ->  lagr_l(c(P), Mult, Mu),
+        V is V1 - Mu,
+        Tom = [c(P)-(-1)|Tom1]
+    ;   V = V1, Tom = Tom1
+    ),
+    (   V < V0 -> Acc = V-Tom ; Acc = V0-T0 ),
+    lagr_cands(Cs, T, Rr, Modo, UA, Mult, Inv, Acc, R).
+
+lagr_item(P, T, Modo, Mult, LP, g(DT, Custo, N, _), Is0, Is) :-
+    capacidade_grupo(Modo, N, Cap),
+    (   Cap > 0
+    ->  lagr_l(pd(P, DT), Mult, L1),
+        lagr_l(td(T, DT), Mult, L2),
+        Cm is Custo + LP + L1 + L2,
+        Is = [i(Cm, Cap, DT)|Is0]
+    ;   Is = Is0
+    ).
+
+lagr_preencher(Is, P, T, Rr, Inv, V0, V, Tom0, Tom) :-
+    (   Rr =< 0
+    ->  V = V0, Tom = Tom0
+    ;   Is = []
+    ->  V = Inv, Tom = Tom0
+    ;   Is = [i(Cm, Cap, DT)|Is1],
+        Toma is min(Cap, Rr),
+        V1 is V0 + Toma*Cm,
+        Rr1 is Rr - Toma,
+        lagr_preencher(Is1, P, T, Rr1, Inv, V1, V, [pd(P, DT)-Toma, td(T, DT)-Toma|Tom0], Tom)
+    ).
+
+% Subgradiente projetado: g_k = uso_k − U_k, sobre as chaves do nó (inclusive
+% coberturas ainda sem escolha), mantidas só as com λ_k > 0 ou g_k > 0.
+lagr_subgradiente(UA, Uso, Mult, G) :-
+    assoc_to_keys(UA, Ks),
+    foldl(lagr_g(UA, Uso, Mult), Ks, [], G).
+
+lagr_g(UA, Uso, Mult, K, G0, G) :-
+    (   get_assoc(K, UA, U)
+    ->  (   get_assoc(K, Uso, X) -> true ; X = 0 ),
+        Gk is X - U,
+        lagr_l(K, Mult, Lam),
+        (   ( Gk > 0 ; Lam > 0 ) -> G = [K-Gk|G0] ; G = G0 )
+    ;   G = G0
+    ).
+
+lagr_atualizar(Passo, K-Gk, M0, M) :-
+    lagr_l(K, M0, L0),
+    L1 is max(0, L0 + Passo*Gk),
+    (   L1 > 0
+    ->  put_assoc(K, M0, L1, M)
+    ;   get_assoc(K, M0, _)
+    ->  del_assoc(K, M0, _, M)
+    ;   M = M0
+    ).
+
 % Ramificação: responsável de menor custo incremental primeiro (Y=1 | Y=0);
 % depois as contagens do dia/turno mais barato, do maior valor ao menor.
 ramificar(inc(_, _, _, _, _, Fixo, _, Cands, _), WsPorDT) :-
@@ -1677,6 +2172,8 @@ rastrear(inc(E, G, _, T, D, Fixo, Rr, Cands, _)) :-
 
 resolver_instancia :-
     construir_modelo(M),
+    construir_indice_posicional(M),
+    lagr_iniciar(M),
     prechecar(M, Inviab),
     (   Inviab \== []
     ->  finalizar_sem_grade('INVIAVEL_COMPROVADA', 'INVIABILIDADE_COMPROVADA', provas_inviavel(prechecagem), Inviab)
@@ -1684,7 +2181,7 @@ resolver_instancia :-
         ->  otimizar(M)
         ;   diag_inviavel('INVIAVEL_POR_PROPAGACAO',
                           'A propagação das restrições obrigatórias demonstrou que não existe grade completa; a combinação causadora não foi isolada',
-                          _{}, D),
+                          _{}, propagacao, D),
             finalizar_sem_grade('INVIAVEL_COMPROVADA', 'INVIABILIDADE_COMPROVADA', provas_inviavel(propagacao), [D])
         )
     ).
@@ -1696,7 +2193,7 @@ otimizar(M) :-
     ->  (   R1 == completo
         ->  diag_inviavel('BUSCA_ESGOTADA',
                           'A busca completa esgotou todas as alternativas legais sem encontrar grade que cumpra as obrigações (CA-54)',
-                          _{}, D),
+                          _{}, busca, D),
             finalizar_sem_grade('INVIAVEL_COMPROVADA', 'INVIABILIDADE_COMPROVADA', provas_inviavel(busca), [D])
         ;   D = _{categoria:resultado, codigo:'SEM_GRADE_NO_PRAZO', severidade:aviso, etapa:busca,
                   mensagem:'O prazo terminou sem grade completa e sem prova de inviabilidade; não se afirma impossibilidade (CA-53, CA-123)',

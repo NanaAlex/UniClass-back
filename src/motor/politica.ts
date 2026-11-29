@@ -2,7 +2,7 @@
 // Fixa no código e versionada: nenhuma rota ou tela a altera (CA-48, CA-72).
 // O motor Prolog tem a mesma política e recusa snapshots com outra (CA-174).
 
-export const VERSAO_MOTOR_ESPERADA = 'staggy-clpfd-2.7.0';
+export const VERSAO_MOTOR_ESPERADA = 'staggy-clpfd-2.8.0';
 export const SCHEMA_SNAPSHOT = 'staggy.snapshot.v1';
 export const SCHEMA_RESULTADO = 'staggy.resultado.v1';
 export const VERSAO_CHAVE = 'staggy.chave.v1';

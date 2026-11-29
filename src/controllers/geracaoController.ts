@@ -6,7 +6,7 @@ import { executarGeracao, type ExecucaoFinal } from '../motor/geracao';
 import { hashTexto } from '../motor/hash';
 import { resumoPainel } from '../motor/painel';
 import { gradePorTurma, projecaoPorProfessor } from '../motor/projecoes';
-import { publicarExecucao } from '../motor/publicacao';
+import { lerConfirmacaoNaoOtima, publicarExecucao, registrarAuditoria, TEXTO_CIENCIA_NAO_OTIMA, VERSAO_CIENCIA_NAO_OTIMA } from '../motor/publicacao';
 import * as repo from '../motor/repositorio';
 import { carregarDadosAdmin, montarSnapshotDeDados, PERIODO_VALIDO } from '../motor/snapshotMysql';
 import type { CamposGrade, Diagnostico, Snapshot } from '../motor/tipos';
@@ -29,12 +29,37 @@ function camposGrade(ev: any): CamposGrade {
 // Hash da grade-base: identifica a grade exata (conteúdo canônico + snapshot)
 const hashGrade = (snapshotHash: string, chave: string) => hashTexto(`${snapshotHash}|${chave}`);
 
+// Erros de conexão com o banco que podem passar sozinhos: a gravação é repetida
+// algumas vezes. Erros de conteúdo (SQL recusado, serialização) não se repetem.
+const ERROS_TRANSITORIOS = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'PROTOCOL_CONNECTION_LOST',
+    'ER_CON_COUNT_ERROR', 'ER_ACCOUNT_HAS_BEEN_LOCKED', 'ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT', 'ER_SERVER_SHUTDOWN']);
+const ESPERAS_RETENTATIVA_MS = [2000, 5000, 10000];
+
+async function comRetentativas<T>(tarefa: () => Promise<T>, rotulo: string, runId: string): Promise<T> {
+    for (let tentativa = 0; ; tentativa++) {
+        try {
+            return await tarefa();
+        } catch (erro) {
+            const codigo = (erro as { code?: string }).code;
+            if (!codigo || !ERROS_TRANSITORIOS.has(codigo) || tentativa >= ESPERAS_RETENTATIVA_MS.length) throw erro;
+            console.error(`Falha transitória ao ${rotulo} (${codigo}); nova tentativa em ${ESPERAS_RETENTATIVA_MS[tentativa]} ms:`, runId);
+            await new Promise((ok) => setTimeout(ok, ESPERAS_RETENTATIVA_MS[tentativa]));
+        }
+    }
+}
+
 // Execução em segundo plano, sob o supervisor (prazo único de 600 s). O
 // último incumbente é guardado periodicamente como candidato recuperável.
+// F-01 / RN-66: se a gravação do resultado falhar, a execução vira
+// ERRO_EXECUCAO com diagnóstico e duração reais, e a melhor grade completa
+// conhecida (a validada, quando houver) fica preservada como candidato; nunca
+// é promovida nem publicada automaticamente.
 async function executarEmSegundoPlano(runId: string, snapshot: Snapshot, avisos: Diagnostico[]) {
+    const inicio = Date.now();
     let salvoEm = 0;
+    let final: ExecucaoFinal | null = null;
     try {
-        const final = await executarGeracao(snapshot, {
+        final = await executarGeracao(snapshot, {
             aoEvento: (ev) => {
                 if (ev.tipo === 'incumbente' && Date.now() - salvoEm > 5000) {
                     salvoEm = Date.now();
@@ -43,19 +68,32 @@ async function executarEmSegundoPlano(runId: string, snapshot: Snapshot, avisos:
             },
         });
         final.diagnosticos = [...final.diagnosticos, ...avisos];
-        await repo.concluirExecucao(pool, runId, final);
+        const concluida = final;
+        await comRetentativas(() => repo.concluirExecucao(pool, runId, concluida), 'gravar o resultado', runId);
     } catch (error) {
         console.error('Erro na execução da geração:', runId, error);
-        const falha: ExecucaoFinal = {
-            run_id: runId, snapshot_hash: snapshot.snapshot_hash, status_final: 'ERRO_EXECUCAO', motivo_termino: 'ERRO_BACKEND',
-            resultado: null, resultado_motor: null, validacao: null, grade_validada: false, candidato_recuperavel: null,
-            encerrado_por_prazo: false, duracao_execucao_ms: 0, tempo_primeira_grade_ms: null, detalhe_tecnico: null,
-            diagnosticos: [{
-                categoria: 'falha_tecnica', codigo: 'ERRO_BACKEND', severidade: 'erro', etapa: 'supervisao', entidades: {},
-                natureza_evidencia: 'falha_tecnica', mensagem: 'Falha técnica do backend durante a geração; não se trata de inviabilidade',
-            }],
-        };
-        await repo.concluirExecucao(pool, runId, falha).catch(() => undefined);
+        const gradeValidada = final && final.grade_validada && final.resultado ? camposGrade(final.resultado) : null;
+        const candidato = gradeValidada ?? final?.candidato_recuperavel ?? null;
+        const falha = final
+            ? {
+                codigo: 'FALHA_PERSISTENCIA_RESULTADO',
+                mensagem: `O motor concluiu (${final.status_final}), mas a gravação do resultado falhou. ` +
+                    (candidato ? 'A melhor grade completa conhecida ficou preservada como candidato recuperável (RN-66); ' : '') +
+                    'a execução é falha técnica, não inviabilidade, e nada foi publicado.',
+            }
+            : { codigo: 'ERRO_BACKEND', mensagem: 'Falha técnica do backend durante a geração; não se trata de inviabilidade' };
+        try {
+            const afetadas = await comRetentativas(() => repo.registrarFalhaTecnica(pool, runId, {
+                ...falha, duracaoMs: final?.duracao_execucao_ms ?? Date.now() - inicio, candidato,
+            }), 'registrar a falha técnica', runId);
+            if (afetadas !== 1) console.error('A execução não estava mais em processamento; a falha não foi registrada:', runId);
+        } catch (erroRegistro) {
+            // Limitação real (banco indisponível): nada foi gravado nesta etapa e
+            // o log diz isso; a linha continua EM_PROCESSAMENTO, com o último
+            // candidato salvo durante a execução, até a varredura de órfãs.
+            console.error(`[RN-66] Não foi possível registrar a falha técnica da execução ${runId}: o resultado e o candidato final NÃO foram gravados; ` +
+                'permanece o último candidato salvo durante a execução.', erroRegistro);
+        }
     }
 }
 
@@ -112,8 +150,10 @@ export async function gerarHorario(req: Request, resposta: Response) {
         const dados = await carregarDadosAdmin(consultar, id, periodo);
         const montado = montarSnapshotDeDados(dados, { runId, periodoLetivo: periodo });
 
-        // RN-37, CA-83: sem confirmação explícita, a geração não começa
-        if (montado.formulario.pendentes > 0 && corpo.confirmarGeracaoAntecipada !== true) {
+        // RN-37, CA-83: sem confirmação explícita, a geração não começa. Sem
+        // formulário do período (F-02) não há pendências a confirmar: a geração
+        // é recusada adiante como ENTRADA_INVALIDA (FORMULARIO_INEXISTENTE)
+        if (dados.formulario && montado.formulario.pendentes > 0 && corpo.confirmarGeracaoAntecipada !== true) {
             return resposta.status(409).json({
                 error: 'Há professores ativos sem resposta enviada; confirme a geração antecipada',
                 codigo: 'CONFIRMACAO_GERACAO_ANTECIPADA',
@@ -129,6 +169,10 @@ export async function gerarHorario(req: Request, resposta: Response) {
         if (gradeBase) {
             const base = await repo.buscarExecucao(pool, id, gradeBase);
             if (!base || !base.grade_validada) return resposta.status(409).json({ error: 'A grade-base precisa ser uma grade completa validada (CA-135)' });
+            // F-02 (RN-70, RN-50): a grade-base e as travas são do período da geração
+            if (base.periodo_letivo !== periodo) {
+                return resposta.status(409).json({ error: `A grade-base é do período ${base.periodo_letivo}; use uma grade de ${periodo} (RN-50, RN-70)` });
+            }
         } else {
             const travas = await repo.listarTravas(pool, id, periodo);
             gradeBase = travas.length ? travas[travas.length - 1].grade_base_run_id : null;
@@ -162,6 +206,36 @@ export async function gerarHorario(req: Request, resposta: Response) {
     }
 }
 
+// F-03: contexto de elegibilidade do período para a tela (formulário vigente do
+// período, ativos, respostas enviadas e pendentes), calculado pelas MESMAS
+// regras da geração (carregarDadosAdmin + montarSnapshotDeDados), sem gravar
+// nada. Nenhuma rota existente devolvia isso: a tela usava dados simulados.
+export async function contextoGeracao(req: Request, resposta: Response) {
+    const { id } = resposta.locals.usuario;
+    const periodo = req.query.periodoLetivo;
+    if (typeof periodo !== 'string' || !PERIODO_VALIDO.test(periodo)) {
+        return resposta.status(400).json({ error: 'Informe periodoLetivo no formato AAAA/1 ou AAAA/2' });
+    }
+    try {
+        const dados = await carregarDadosAdmin(consultar, id, periodo);
+        const montado = montarSnapshotDeDados(dados, { runId: 'contexto', periodoLetivo: periodo });
+        const f = dados.formulario;
+        return resposta.json({
+            periodoLetivo: periodo,
+            formulario: f ? { id: f.id_formulario, nome: f.nome ?? null, status: f.status, periodoLetivo: f.periodo_letivo ?? null } : null,
+            professores_ativos: montado.formulario.professores_ativos,
+            respostas_enviadas: montado.formulario.respostas_enviadas,
+            pendentes: montado.formulario.pendentes,
+            professores_pendentes: montado.formulario.professores_pendentes,
+            diagnosticos: [...montado.erros, ...montado.avisos],
+            em_processamento: await repo.existeEmProcessamento(pool, id),
+        });
+    } catch (error) {
+        console.error('Erro ao montar o contexto da geração:', error);
+        return resposta.status(500).json({ error: 'Erro interno ao consultar o contexto da geração' });
+    }
+}
+
 export async function listarGeracoes(req: Request, resposta: Response) {
     const { id } = resposta.locals.usuario;
     const periodo = req.query.periodoLetivo;
@@ -189,8 +263,21 @@ export async function verGeracao(req: Request, resposta: Response) {
             { run_id: exec.run_id, curso_id: exec.curso_id, periodo_letivo_id: exec.periodo_letivo, status: exec.status },
             exec.contexto_formulario);
         const comGrade = exec.grade_validada && exec.resultado && exec.snapshot;
+        // RN-81, ET-25: VALIDA_NAO_OTIMA só se publica com a ciência expressa,
+        // ligada ao snapshot_hash desta proposta; OTIMA_COMPROVADA, pelo caminho normal
+        const publicacao = exec.publicada_em
+            ? { modo: 'publicada' }
+            : comGrade && exec.status === 'VALIDA_NAO_OTIMA'
+                ? { modo: 'com_ciencia', texto_ciencia: TEXTO_CIENCIA_NAO_OTIMA, versao_ciencia: VERSAO_CIENCIA_NAO_OTIMA, snapshot_hash: exec.snapshot_hash }
+                : comGrade && exec.status === 'OTIMA_COMPROVADA' ? { modo: 'direta' } : { modo: 'indisponivel' };
         return resposta.json({
             painel,
+            publicacao,
+            // F-03: datas da execução e seleções dos participantes congeladas no
+            // snapshot (a tela confere as edições com os mesmos dados da API)
+            iniciada_em: exec.iniciada_em,
+            concluida_em: exec.concluida_em,
+            participantes: exec.snapshot?.professores_participantes ?? [],
             grade_base_run_id: exec.grade_base_run_id,
             publicada_em: exec.publicada_em,
             travas_aplicadas: exec.snapshot?.travas ?? [],
@@ -276,20 +363,29 @@ export async function publicarGeracao(req: Request, resposta: Response) {
     const { id } = resposta.locals.usuario;
     const runId = String(req.params.runId);
     if (!UUID.test(runId)) return resposta.status(404).json({ error: 'Geração não encontrada' });
-    // CA-216: status, custo, travas ou base nunca vêm do cliente
-    if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
-        return resposta.status(400).json({ error: 'A publicação não aceita dados no corpo; ela usa somente a execução validada' });
-    }
+    // CA-216: status, custo, travas ou base nunca vêm do cliente; o único dado
+    // aceito é a ciência expressa para VALIDA_NAO_OTIMA (RN-81, ET-25)
+    const corpo = lerConfirmacaoNaoOtima(req.body);
+    if (!corpo.ok) return resposta.status(400).json({ error: corpo.mensagem });
     const conexao = await pool.getConnection();
     try {
         await conexao.beginTransaction();
-        const r = await publicarExecucao(conexao, id, runId, id);
+        const r = await publicarExecucao(conexao, id, runId, id, corpo.confirmacao);
         if (!r.ok) {
             await conexao.rollback();
+            // RN-82: a recusa também fica no histórico (fora da transação revertida)
+            await registrarAuditoria(pool, id, 'PUBLICACAO_GRADE_RECUSADA', {
+                run_id: runId, codigo: r.codigo, mensagem: r.mensagem, com_confirmacao_nao_otima: corpo.confirmacao !== null,
+            }).catch((e) => console.error('Erro ao registrar recusa de publicação:', runId, e));
             return resposta.status(r.status).json({ error: r.mensagem, codigo: r.codigo, diagnosticos: r.diagnosticos ?? [] });
         }
         await conexao.commit();
-        return resposta.json({ message: 'Horário publicado', geracoes: r.geracoes, aulas: r.aulas });
+        return resposta.json({
+            message: r.excepcional
+                ? 'Horário publicado com ciência de que a otimalidade não foi comprovada; o status continua VALIDA_NAO_OTIMA'
+                : 'Horário publicado',
+            geracoes: r.geracoes, aulas: r.aulas, excepcional: r.excepcional, statusTecnico: r.status_tecnico,
+        });
     } catch (error) {
         await conexao.rollback();
         console.error('Erro ao publicar geração:', error);

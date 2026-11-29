@@ -15,8 +15,13 @@
 // - disponibilidade: o bloco só é selecionado se todas as suas aulas
 //   (slot_aula) estiverem disponíveis; seleção parcial vira aviso (RN-16);
 // - participantes: professores ativos e vinculados com resposta ENVIADA ao
-//   formulário vigente (o mais recente); LIBERADA_PARA_ALTERACAO conta como
-//   pendente (RN-20, RN-22, RN-37).
+//   formulário vigente DO PERÍODO da geração; LIBERADA_PARA_ALTERACAO conta
+//   como pendente (RN-20, RN-22, RN-37);
+// - formulário vigente (F-02, RN-23, RN-38, RN-70, CA-89, CA-91): a edição
+//   mais recente (maior id_formulario: cada edição é uma linha nova) entre os
+//   formulários do administrador com periodo_letivo = período da geração.
+//   Formulários de outro período ou sem período nunca entram, nem como
+//   alternativa: sem formulário do período, a geração é recusada.
 
 import { hashSnapshot } from './hash';
 import { LIMITE_EXECUCAO_SEGUNDOS, politicaDoSnapshot, SCHEMA_SNAPSHOT } from './politica';
@@ -28,7 +33,10 @@ export type Consultar = (sql: string, params?: unknown[]) => Promise<any[]>;
 export interface DadosAdmin {
   idAdmin: number;
   cursos: { id_curso: number }[];
-  formulario: { id_formulario: number; status: string } | null;
+  // periodo_letivo: sempre preenchido por carregarDadosAdmin (ausente só em dados montados à mão)
+  formulario: { id_formulario: number; status: string; periodo_letivo?: string | null; nome?: string } | null;
+  // Quantos formulários do administrador são de outro período ou sem período (só para o diagnóstico)
+  formulariosForaDoPeriodo?: number;
   semestres: { id_semestre: number; periodo_letivo: string | null }[];
   turmas: { id_turma: number; id_semestre: number; turno: string }[];
   materias: { id_materia: number; id_semestre: number; qtd_aulas_semana: number; qtd_professores: number }[];
@@ -71,9 +79,18 @@ export async function carregarDadosAdmin(consultar: Consultar, idAdmin: number, 
   const trava = bloquear ? ' FOR SHARE' : '';
   const filtroPeriodo = '(s.periodo_letivo IS NULL OR s.periodo_letivo = ?)';
   const cursos = await consultar(`SELECT id_curso FROM curso WHERE id_admin = ? AND ativo = TRUE ORDER BY id_curso${trava}`, [idAdmin]);
+  // F-02: só o formulário do período (edição vigente = a mais recente do período)
   const formularios = await consultar(
-    `SELECT id_formulario, status FROM formulario WHERE id_admin = ? ORDER BY id_formulario DESC LIMIT 1${trava}`, [idAdmin]);
+    `SELECT id_formulario, nome, status, periodo_letivo FROM formulario
+      WHERE id_admin = ? AND periodo_letivo = ?
+      ORDER BY id_formulario DESC LIMIT 1${trava}`, [idAdmin, periodo]);
   const formulario = formularios.length ? formularios[0] : null;
+  let formulariosForaDoPeriodo = 0;
+  if (!formulario) {
+    const fora = await consultar(
+      'SELECT COUNT(*) AS n FROM formulario WHERE id_admin = ? AND (periodo_letivo IS NULL OR periodo_letivo <> ?)', [idAdmin, periodo]);
+    formulariosForaDoPeriodo = Number(fora[0]?.n ?? 0);
+  }
   const semestres = await consultar(
     `SELECT s.id_semestre, s.periodo_letivo FROM semestre s WHERE s.id_admin = ? AND s.ativo = TRUE AND ${filtroPeriodo}${trava}`,
     [idAdmin, periodo]);
@@ -115,7 +132,7 @@ export async function carregarDadosAdmin(consultar: Consultar, idAdmin: number, 
   const travas = await consultar(
     `SELECT id_trava, tipo, dados, grade_base_hash FROM trava_geracao WHERE id_admin = ? AND periodo_letivo = ? ORDER BY id_trava${trava}`,
     [idAdmin, periodo]);
-  return { idAdmin, cursos, formulario, semestres, turmas, materias, dias, blocos, slots, professores, respostas, interesses, disponibilidades, preferencias, travas };
+  return { idAdmin, cursos, formulario, formulariosForaDoPeriodo, semestres, turmas, materias, dias, blocos, slots, professores, respostas, interesses, disponibilidades, preferencias, travas };
 }
 
 const TURNOS = new Set(['MANHA', 'TARDE', 'NOITE']);
@@ -136,7 +153,18 @@ export function montarSnapshotDeDados(d: DadosAdmin, opcoes: { runId: string; pe
     professores_pendentes: pendentes.map((p) => ({ id: String(p.id_usuario), nome: p.nome })),
     geracao_antecipada_confirmada: false,
   };
-  if (!d.formulario) erros.push(diag('erro', 'FORMULARIO_INEXISTENTE', 'Nenhum formulário foi publicado; não há respostas para gerar a grade (ET-01)'));
+  // F-02 (RN-70, CA-91): sem formulário do período não há respostas válidas;
+  // respostas de outro período nunca substituem as do período pedido
+  if (!d.formulario) {
+    erros.push(diag('erro', 'FORMULARIO_INEXISTENTE',
+      `Não há formulário lançado para o período letivo ${opcoes.periodoLetivo}; respostas de outros períodos não são usadas (ET-01, RN-70, CA-91)`,
+      { periodo_letivo: opcoes.periodoLetivo, formularios_de_outros_periodos: d.formulariosForaDoPeriodo ?? 0 }));
+  } else if (d.formulario.periodo_letivo !== undefined && d.formulario.periodo_letivo !== opcoes.periodoLetivo) {
+    // Defesa em profundidade: quem montar DadosAdmin à mão não atravessa períodos
+    erros.push(diag('erro', 'FORMULARIO_DE_OUTRO_PERIODO',
+      `O formulário ${d.formulario.id_formulario} pertence ao período ${d.formulario.periodo_letivo ?? '(sem período)'}, não a ${opcoes.periodoLetivo} (RN-70)`,
+      { formulario_id: String(d.formulario.id_formulario), periodo_do_formulario: d.formulario.periodo_letivo ?? null, periodo_letivo: opcoes.periodoLetivo }));
+  }
 
   // K global e estrutura ordinal dos blocos (RN-09, RN-10, RN-11, RN-35)
   const ks = [...new Set(d.blocos.map((b) => b.qtd_aulas))];

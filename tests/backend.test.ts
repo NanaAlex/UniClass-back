@@ -167,7 +167,7 @@ function execucao(status: StatusFinal, ocupacoes: Ocupacao[] = [], extras: Parti
   const resultado = {
     ocupacoes, C: comGrade ? 10 : null, parcelas: comGrade ? { dia_turno: 6, disciplina: 4 } : null, prova_por_nivel: provas,
     max_M_p: comGrade ? { num: 5, den: 2 } : null, amplitude_M: comGrade ? { num: 1, den: 1 } : null, chave_canonica: comGrade ? 'k' : null,
-    versao_motor: 'staggy-clpfd-2.7.0',
+    versao_motor: 'staggy-clpfd-2.8.0',
   } as unknown as ResultadoMotor;
   return {
     run_id: 'r', snapshot_hash: 'h', status_final: status, motivo_termino: status === 'VALIDA_NAO_OTIMA' ? 'LIMITE_TEMPO' : 'BUSCA_CONCLUIDA',
@@ -224,8 +224,14 @@ describe('Painel técnico da geração (RN-59, RN-60, ET-12)', () => {
     assert.match(justificativa(execucao('ERRO_EXECUCAO')).texto, /Não se trata de inviabilidade/);
   });
 
-  it('CA-195: grade válida não ótima não é publicável', () => {
-    assert.equal(resumoPainel(s, execucao('VALIDA_NAO_OTIMA', []), meta, form).publicavel, false);
+  it('CA-195 (substituído pelo aditivo v2.8, RN-81): válida não ótima só é publicável com ciência expressa', () => {
+    const p = resumoPainel(s, execucao('VALIDA_NAO_OTIMA', []), meta, form);
+    assert.equal(p.publicavel, false);
+    assert.equal(p.publicavel_com_ciencia, true);
+    assert.match(p.justificativa!.texto, /ciência expressa do administrador/);
+    const otima = resumoPainel(s, execucao('OTIMA_COMPROVADA', []), meta, form);
+    assert.equal(otima.publicavel, true);
+    assert.equal(otima.publicavel_com_ciencia, false);
   });
 
   it('ET-12: EM_PROCESSAMENTO é só estado de interface', () => {

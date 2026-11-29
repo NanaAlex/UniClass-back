@@ -54,7 +54,8 @@ export function justificativa(e: Pick<ExecucaoFinal, 'status_final' | 'motivo_te
           'A grade é utilizável: cumpre todas as obrigações e foi aprovada pela validação independente. ' +
           (limiteTempo ? 'O limite de 600 segundos foi atingido antes de concluir as provas. ' : '') +
           (comprovados.length ? `Comprovados: ${listar(comprovados)}. ` : 'Nenhum nível da hierarquia foi comprovado. ') +
-          `Não comprovados: ${listar(pendentes)}. A publicação de grade não ótima depende de autorização institucional ainda não homologada.`,
+          `Não comprovados: ${listar(pendentes)}. Pode existir uma distribuição de preferências melhor; ` +
+          'a publicação exige a ciência expressa do administrador e mantém o status VALIDA_NAO_OTIMA (RN-81).',
         niveis_comprovados: comprovados,
         niveis_nao_comprovados: pendentes,
       };
@@ -160,6 +161,9 @@ export function resumoPainel(
       .map(diagnosticoPublico)
       .sort((a, b) => (a.severidade === b.severidade ? compararIds(a.codigo, b.codigo) : a.severidade === 'erro' ? -1 : 1)),
     candidato_recuperavel_disponivel: Boolean(e?.candidato_recuperavel),
+    // publicavel: pelo caminho normal (OTIMA_COMPROVADA). VALIDA_NAO_OTIMA só
+    // com a ciência expressa do administrador (RN-81, aditivo v2.8).
     publicavel: Boolean(grade && e!.status_final === 'OTIMA_COMPROVADA'),
+    publicavel_com_ciencia: Boolean(grade && e!.status_final === 'VALIDA_NAO_OTIMA'),
   };
 }

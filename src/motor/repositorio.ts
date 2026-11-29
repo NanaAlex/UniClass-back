@@ -5,7 +5,9 @@
 
 import type { ExecucaoFinal } from './geracao';
 import type { ContextoFormulario } from './painel';
+import * as Q from './racional';
 import type { CamposGrade, Diagnostico, Snapshot, StatusExecucao, Trava } from './tipos';
+import type { Recomputo, ResultadoValidacao } from './validador';
 
 export interface Executor {
   query: (sql: string, params?: unknown[]) => Promise<unknown>;
@@ -16,8 +18,75 @@ async function linhas(ex: Executor, sql: string, params: unknown[] = []): Promis
   return rows;
 }
 
+// Sem conversão implícita: um BigInt fora dos campos tratados abaixo continua
+// sendo erro (TypeError), nunca um número arredondado em silêncio.
 const json = (v: unknown) => (v === undefined || v === null ? null : JSON.stringify(v));
 const lerJson = <T>(v: unknown): T | null => (v === null || v === undefined ? null : ((typeof v === 'string' ? JSON.parse(v) : v) as T));
+
+// F-01: o recomputo da validação independente traz médias racionais exatas em
+// BigInt (validador.ts, Q.Racional). Na coluna `validacao` elas vão como texto
+// decimal ({num: "29", den: "3"}): exato para qualquer magnitude. A leitura
+// reconstrói o BigInt e recusa texto que não seja inteiro.
+type RecomputoPersistido = Omit<Recomputo, 'porProfessor' | 'maxM' | 'minM' | 'amplitude'> & {
+  porProfessor: (Omit<Recomputo['porProfessor'][number], 'media'> & { media: Q.RacionalTexto | null })[];
+  maxM: Q.RacionalTexto | null;
+  minM: Q.RacionalTexto | null;
+  amplitude: Q.RacionalTexto | null;
+};
+export type ValidacaoPersistida = Omit<ResultadoValidacao, 'recomputo'> & { recomputo: RecomputoPersistido | null };
+
+const textoOuNulo = (r: Q.Racional | null) => (r === null ? null : Q.paraTexto(r));
+const racionalOuNulo = (r: unknown) => (r === null || r === undefined ? null : Q.deTexto(r));
+
+export function validacaoParaPersistencia(v: ResultadoValidacao | null): ValidacaoPersistida | null {
+  if (!v) return null;
+  const rc = v.recomputo;
+  return {
+    aprovada: v.aprovada,
+    erros: v.erros,
+    recomputo: rc
+      ? {
+        ...rc,
+        porProfessor: rc.porProfessor.map((p) => ({ ...p, media: textoOuNulo(p.media) })),
+        maxM: textoOuNulo(rc.maxM),
+        minM: textoOuNulo(rc.minM),
+        amplitude: textoOuNulo(rc.amplitude),
+      }
+      : null,
+  };
+}
+
+export function validacaoDaPersistencia(j: unknown): ResultadoValidacao | null {
+  if (j === null || j === undefined) return null;
+  const v = j as ValidacaoPersistida;
+  const rc = v.recomputo;
+  return {
+    aprovada: v.aprovada,
+    erros: v.erros ?? [],
+    recomputo: rc
+      ? {
+        ...rc,
+        porProfessor: (rc.porProfessor ?? []).map((p) => ({ ...p, media: racionalOuNulo(p.media) })),
+        maxM: racionalOuNulo(rc.maxM),
+        minM: racionalOuNulo(rc.minM),
+        amplitude: racionalOuNulo(rc.amplitude),
+      }
+      : null,
+  };
+}
+
+// A validação gravada só serve para auditoria (a publicação revalida do zero);
+// uma linha ilegível não derruba a consulta da execução, mas fica registrada.
+function lerValidacao(runId: string, v: unknown): ResultadoValidacao | null {
+  try {
+    return validacaoDaPersistencia(lerJson(v));
+  } catch (e) {
+    console.error('Validação gravada ilegível na execução', runId, e);
+    return null;
+  }
+}
+
+const linhasAfetadas = (r: unknown) => Number((Array.isArray(r) ? (r[0] as { affectedRows?: number }) : undefined)?.affectedRows ?? 0);
 
 export interface ExecucaoRegistrada {
   run_id: string;
@@ -57,7 +126,7 @@ function deLinha(r: any): ExecucaoRegistrada {
     motivo_termino: r.motivo_termino,
     grade_validada: r.grade_validada === 1 || r.grade_validada === true,
     resultado: lerJson(r.resultado),
-    validacao: lerJson(r.validacao),
+    validacao: lerValidacao(r.run_id, r.validacao),
     diagnosticos: lerJson<Diagnostico[]>(r.diagnosticos) ?? [],
     candidato_recuperavel: lerJson<CamposGrade>(r.candidato_recuperavel),
     contexto_formulario: lerJson<ContextoFormulario>(r.contexto_formulario),
@@ -94,17 +163,47 @@ export async function salvarCandidato(ex: Executor, runId: string, candidato: Ca
   await ex.query(`UPDATE execucao_geracao SET candidato_recuperavel = ? WHERE run_id = ? AND status = 'EM_PROCESSAMENTO'`, [json(candidato), runId]);
 }
 
+// Uma única instrução (sem gravação parcial). ERRO_EXECUCAO sem candidato novo
+// mantém o candidato já preservado durante a execução (RN-66). Nenhuma linha
+// afetada é erro: o chamador não pode tratar como gravado o que não foi.
 export async function concluirExecucao(ex: Executor, runId: string, f: ExecucaoFinal) {
-  await ex.query(
+  const candidato = json(f.candidato_recuperavel);
+  const r = await ex.query(
     `UPDATE execucao_geracao
         SET status = ?, motivo_termino = ?, grade_validada = ?, resultado = ?, validacao = ?, diagnosticos = ?,
-            candidato_recuperavel = ?, versao_motor = ?, policy_version = ?,
+            candidato_recuperavel = IF(? = 'ERRO_EXECUCAO', COALESCE(?, candidato_recuperavel), ?),
+            versao_motor = ?, policy_version = ?,
             duracao_ms = ?, tempo_primeira_grade_ms = ?, concluida_em = NOW(3)
       WHERE run_id = ? AND status = 'EM_PROCESSAMENTO'`,
-    [f.status_final, f.motivo_termino, f.grade_validada, json(f.resultado_motor), json(f.validacao), json(f.diagnosticos),
-      json(f.candidato_recuperavel), f.resultado_motor?.versao_motor ?? null, f.resultado_motor?.policy_version ?? null,
+    [f.status_final, f.motivo_termino, f.grade_validada, json(f.resultado_motor), json(validacaoParaPersistencia(f.validacao)), json(f.diagnosticos),
+      f.status_final, candidato, candidato, f.resultado_motor?.versao_motor ?? null, f.resultado_motor?.policy_version ?? null,
       f.duracao_execucao_ms, f.tempo_primeira_grade_ms, runId],
   );
+  if (linhasAfetadas(r) !== 1) throw new Error(`A execução ${runId} não estava em processamento; o resultado não foi gravado`);
+}
+
+// Falha técnica depois que a execução começou (RN-66, CA-175): ERRO_EXECUCAO
+// com diagnóstico, duração real e o melhor candidato conhecido. Sem candidato
+// novo, o já preservado durante a execução continua (COALESCE). Nunca promove
+// o candidato a resultado: resultado e validação ficam vazios.
+export async function registrarFalhaTecnica(
+  ex: Executor,
+  runId: string,
+  f: { codigo: string; mensagem: string; duracaoMs: number; candidato: CamposGrade | null },
+): Promise<number> {
+  const diagnostico: Diagnostico = {
+    categoria: 'falha_tecnica', codigo: f.codigo, severidade: 'erro', etapa: 'persistencia', entidades: {},
+    natureza_evidencia: 'falha_tecnica', mensagem: f.mensagem,
+  };
+  const r = await ex.query(
+    `UPDATE execucao_geracao
+        SET status = 'ERRO_EXECUCAO', motivo_termino = ?, grade_validada = FALSE, resultado = NULL, validacao = NULL,
+            diagnosticos = ?, candidato_recuperavel = COALESCE(?, candidato_recuperavel),
+            duracao_ms = ?, concluida_em = NOW(3)
+      WHERE run_id = ? AND status = 'EM_PROCESSAMENTO'`,
+    [f.codigo, json([diagnostico]), json(f.candidato), Math.round(f.duracaoMs), runId],
+  );
+  return linhasAfetadas(r);
 }
 
 export async function buscarExecucao(ex: Executor, idAdmin: number, runId: string, bloquear = false): Promise<ExecucaoRegistrada | null> {

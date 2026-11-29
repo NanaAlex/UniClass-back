@@ -15,7 +15,7 @@ import { lerDados, salvarDados }                                                
 import { listarFormulariosDoAdmin, lancarFormulario, editarDatasFormulario,
          abrirFormulario, encerrarFormulario, listarProfessoresDoFormulario }                                      from "../controllers/publicacaoController"
 import { gerarHorario, listarGeracoes, verGeracao, listarTravasDoPeriodo,
-         aplicarEdicao, publicarGeracao }                                         from "../controllers/geracaoController";
+         aplicarEdicao, publicarGeracao, contextoGeracao }                        from "../controllers/geracaoController";
 
 
 const router = Router();
@@ -81,6 +81,7 @@ router.get('/formularios/:idFormulario/professores', listarProfessoresDoFormular
 router.post('/geracoes', gerarHorario);
 router.get('/geracoes', listarGeracoes);
 router.get('/geracoes/travas', listarTravasDoPeriodo);
+router.get('/geracoes/contexto', contextoGeracao);
 router.get('/geracoes/:runId', verGeracao);
 router.post('/geracoes/:runId/edicoes', aplicarEdicao);
 router.post('/geracoes/:runId/publicar', publicarGeracao);
