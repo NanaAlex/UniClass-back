@@ -38,6 +38,7 @@ import {
   listarSolicitacoesProfessor,
   verSolicitacaoFormulario,
   decidirSolicitacaoFormulario,
+  marcarSolicitacaoHorarioComoLida,
   alterarStatusConta,
 } from "../src/controllers/gestaoProfessorController";
 
@@ -122,14 +123,21 @@ describe("listarProfessores", () => {
     return res;
   }
 
+  // Sem filtro, a listagem faz uma 2a consulta (convites pendentes, RF 6.4): por padrao, nenhum convite
+  beforeEach(() => {
+    query.mockResolvedValue([[]]);
+  });
+
   describe("consulta ao banco", () => {
     test("usa o id do administrador logado e o padrão de busca para nome e e-mail", async () => {
       query.mockResolvedValueOnce([[]]);
 
       await listar({ nome: "ana" }, 42);
 
-      expect(query).toHaveBeenCalledTimes(1);
+      // professores e, sem filtro, os convites pendentes (busca pelo e-mail convidado)
+      expect(query).toHaveBeenCalledTimes(2);
       expect(query.mock.calls[0][1]).toEqual([42, "%ana%", "%ana%"]);
+      expect(query.mock.calls[1][1]).toEqual([42, "%ana%"]);
     });
 
     test("só traz professores com vínculo ativo com o administrador, ordenados por nome", async () => {
@@ -183,7 +191,8 @@ describe("listarProfessores", () => {
       const sql = sqlDe(query, 0);
       // as duas primeiras etiquetas usam formulario/resposta; a terceira usa geracao/solicitacao de horario
       expect(sql.match(/f\.id_admin = v\.id_admin/g)).toHaveLength(2);
-      expect(sql.match(/r\.id_professor = u\.id_usuario/g)).toHaveLength(2);
+      // +1: a data da resposta ao formulario mais recente (dataResposta) tambem olha o professor da linha
+      expect(sql.match(/r\.id_professor = u\.id_usuario/g)).toHaveLength(3);
       expect(sql.match(/g\.id_admin = v\.id_admin/g)).toHaveLength(1);
       expect(sql.match(/sh\.id_professor = u\.id_usuario/g)).toHaveLength(1);
     });
@@ -321,6 +330,7 @@ describe("listarProfessores", () => {
             solicitouAlteracaoHorario: true,
           },
         ],
+        convites: [],
       });
       expect(res.status).not.toHaveBeenCalled();
     });
@@ -381,7 +391,7 @@ describe("listarProfessores", () => {
 
       const res = await listar();
 
-      expect(res.json).toHaveBeenCalledWith({ professores: [], message: "Nenhum professor vinculado" });
+      expect(res.json).toHaveBeenCalledWith({ professores: [], convites: [], message: "Nenhum professor vinculado" });
       expect(res.status).not.toHaveBeenCalled();
     });
 
@@ -390,7 +400,7 @@ describe("listarProfessores", () => {
 
       const res = await listar({ nome: "   " });
 
-      expect(res.json).toHaveBeenCalledWith({ professores: [], message: "Nenhum professor vinculado" });
+      expect(res.json).toHaveBeenCalledWith({ professores: [], convites: [], message: "Nenhum professor vinculado" });
     });
 
     test("com busca: 'Nenhum professor encontrado'", async () => {
@@ -398,7 +408,7 @@ describe("listarProfessores", () => {
 
       const res = await listar({ nome: "zzz" });
 
-      expect(res.json).toHaveBeenCalledWith({ professores: [], message: "Nenhum professor encontrado" });
+      expect(res.json).toHaveBeenCalledWith({ professores: [], convites: [], message: "Nenhum professor encontrado" });
     });
 
     test("com filtro: 'Nenhum professor encontrado'", async () => {
@@ -406,7 +416,7 @@ describe("listarProfessores", () => {
 
       const res = await listar({ filtro: "resposta-pendente" });
 
-      expect(res.json).toHaveBeenCalledWith({ professores: [], message: "Nenhum professor encontrado" });
+      expect(res.json).toHaveBeenCalledWith({ professores: [], convites: [], message: "Nenhum professor encontrado" });
     });
 
     test("com busca e filtro: 'Nenhum professor encontrado'", async () => {
@@ -414,7 +424,74 @@ describe("listarProfessores", () => {
 
       const res = await listar({ nome: "zzz", filtro: "alteracao-horario" });
 
-      expect(res.json).toHaveBeenCalledWith({ professores: [], message: "Nenhum professor encontrado" });
+      expect(res.json).toHaveBeenCalledWith({ professores: [], convites: [], message: "Nenhum professor encontrado" });
+    });
+  });
+
+  describe("convites pendentes (RF 6.4, RN-37)", () => {
+    const convite = (extra: any = {}) => ({
+      id_convite: 40,
+      email_destino: "novo@escola.com",
+      tipo_convite: "EMAIL",
+      data_envio: "2026-11-20T10:00:00",
+      data_expiracao: "2026-11-27T10:00:00",
+      ...extra,
+    });
+
+    test("só convites PENDENTES, no prazo, do administrador e de quem ainda não tem vínculo ativo", async () => {
+      await listar({}, 42);
+
+      const sql = sqlDe(query, 1);
+      expect(sql).toContain("FROM convite_professor c");
+      expect(sql).toContain("c.id_admin = ?");
+      expect(sql).toContain("c.status = 'PENDENTE'");
+      expect(sql).toContain("c.data_expiracao > NOW()");
+      expect(sql).toContain("c.email_destino LIKE ?");
+      expect(sql).toContain("NOT EXISTS (SELECT 1 FROM vinculo_professor_admin v");
+    });
+
+    test("monta cada convite sem o nome do convidado", async () => {
+      query.mockResolvedValueOnce([[]]).mockResolvedValueOnce([[convite()]]);
+
+      const res = await listar();
+
+      expect(res.json).toHaveBeenCalledWith({
+        professores: [],
+        convites: [
+          {
+            idConvite: 40,
+            email: "novo@escola.com",
+            tipo: "EMAIL",
+            dataEnvio: "2026-11-20T10:00:00",
+            dataExpiracao: "2026-11-27T10:00:00",
+          },
+        ],
+      });
+    });
+
+    test("com convite e sem professor, não há campo message", async () => {
+      query.mockResolvedValueOnce([[]]).mockResolvedValueOnce([[convite()]]);
+
+      const res = await listar();
+
+      expect(res.json.mock.calls[0][0]).not.toHaveProperty("message");
+    });
+
+    test("com filtro, os convites não são consultados (convidado não deve resposta nem tem pedido)", async () => {
+      const res = await listar({ filtro: "resposta-pendente" });
+
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(res.json.mock.calls[0][0].convites).toEqual([]);
+    });
+
+    test("erro ao buscar os convites: 500", async () => {
+      const falha = new Error("banco caiu");
+      query.mockResolvedValueOnce([[]]).mockRejectedValueOnce(falha);
+
+      const res = await listar();
+
+      expect(res.status).toHaveBeenCalledWith(500);
+      expect(erroConsole).toHaveBeenCalledWith("Erro ao listar professores:", falha);
     });
   });
 
@@ -930,9 +1007,15 @@ describe("listarSolicitacoesProfessor", () => {
     materia: "Algoritmos",
     dia_semana: "SEGUNDA",
     numero_aula: 3,
+    turno: "MANHA",
+    posicao: "3", // o MySQL devolve a soma como texto
+    turma: "A",
+    numero_semestre: 1,
     motivo: "Quero trocar de dia",
     status: "PENDENTE",
     data_envio: "2026-12-04T09:00:00.000Z",
+    data_leitura: null,
+    resposta: null,
     ...extra,
   });
 
@@ -1013,6 +1096,7 @@ describe("listarSolicitacoesProfessor", () => {
             status: "APROVADA",
             data_analise: "2026-12-05T09:00:00.000Z",
             motivo: "Outro motivo",
+            resposta: "Pode reenviar",
           }),
         ],
       ])
@@ -1030,6 +1114,7 @@ describe("listarSolicitacoesProfessor", () => {
         status: "PENDENTE",
         dataSolicitacao: "2026-12-03T09:00:00.000Z",
         dataAnalise: null,
+        resposta: null, // pendente: ainda sem resposta do administrador
       },
       {
         id: 10,
@@ -1039,6 +1124,7 @@ describe("listarSolicitacoesProfessor", () => {
         status: "APROVADA",
         dataSolicitacao: "2026-12-03T09:00:00.000Z",
         dataAnalise: "2026-12-05T09:00:00.000Z",
+        resposta: "Pode reenviar", // a mensagem da notificação da decisão
       },
     ]);
   });
@@ -1059,10 +1145,20 @@ describe("listarSolicitacoesProfessor", () => {
         versao: 2,
         statusGeracao: "PREVIA",
         semestre: "1º semestre",
-        aula: { idAula: 70, materia: "Algoritmos", dia: "SEGUNDA", aula: 3 },
+        aula: {
+          idAula: 70,
+          materia: "Algoritmos",
+          dia: "SEGUNDA",
+          aula: 3,
+          turno: "MANHA",
+          posicao: 3,
+          turma: { nome: "A", numeroSemestre: 1 },
+        },
         motivo: "Quero trocar de dia",
         status: "PENDENTE",
         dataEnvio: "2026-12-04T09:00:00.000Z",
+        dataLeitura: null,
+        resposta: null,
       },
     ]);
   });
@@ -1079,6 +1175,20 @@ describe("listarSolicitacoesProfessor", () => {
     await listarSolicitacoesProfessor(criarReq(params), res);
 
     expect(res.json.mock.calls[0][0].horario[0].aula).toBeNull();
+  });
+
+  test("pedido de horário lido: devolve quando foi lido e a resposta do administrador (RF 9.5)", async () => {
+    query
+      .mockResolvedValueOnce([[professorDoBanco()]])
+      .mockResolvedValueOnce([[]])
+      .mockResolvedValueOnce([[doHorario({ data_leitura: "2026-12-05T10:00:00.000Z", resposta: "Vou ajustar" })]]);
+    const res = criarRes();
+
+    await listarSolicitacoesProfessor(criarReq(params), res);
+
+    const [pedido] = res.json.mock.calls[0][0].horario;
+    expect(pedido.dataLeitura).toBe("2026-12-05T10:00:00.000Z");
+    expect(pedido.resposta).toBe("Vou ajustar");
   });
 
   test.each([
@@ -1275,12 +1385,13 @@ describe("decidirSolicitacaoFormulario", () => {
       ["só espaços", { resposta: "   " }],
       ["não é texto (número)", { resposta: 123 }],
       ["nulo", { resposta: null }],
-    ])("recusar com o motivo %s: 400 'Informe o motivo da recusa'", async (_nome, extra) => {
+    ])("recusar com o texto %s é aceito: a resposta é opcional (passa para a consulta do pedido)", async (_nome, extra) => {
+      query.mockResolvedValueOnce([[]]); // pedido não encontrado: prova que a validação passou
+
       const res = await decidir({ decisao: "REJEITADA", ...extra });
 
-      expect(res.status).toHaveBeenCalledWith(400);
-      expect(res.json).toHaveBeenCalledWith({ error: "Informe o motivo da recusa" });
-      expect(query).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(query).toHaveBeenCalledTimes(1);
     });
 
     test("aprovar não exige texto de resposta (passa para a consulta do pedido)", async () => {
@@ -1338,10 +1449,12 @@ describe("decidirSolicitacaoFormulario", () => {
       expect(res.json).toHaveBeenCalledWith({ error: "Decisão inválida; use APROVADA ou REJEITADA" });
     });
 
-    test("recusar sem motivo vale mais que o limite de tamanho (vem antes)", async () => {
-      const res = await decidir({ decisao: "REJEITADA", resposta: "   " });
+    test("só espaços contam como sem texto, e não como texto longo demais", async () => {
+      query.mockResolvedValueOnce([[]]);
 
-      expect(res.json).toHaveBeenCalledWith({ error: "Informe o motivo da recusa" });
+      const res = await decidir({ decisao: "REJEITADA", resposta: " ".repeat(600) });
+
+      expect(res.status).toHaveBeenCalledWith(404);
     });
   });
 
@@ -1419,7 +1532,11 @@ describe("decidirSolicitacaoFormulario", () => {
       const res = await decidir({ decisao: "APROVADA" });
 
       expect(res.status).not.toHaveBeenCalled();
-      expect(res.json).toHaveBeenCalledWith({ message: "Solicitação aprovada" });
+      // a resposta devolvida é a mesma mensagem gravada na notificação (a tela mostra o mesmo texto ao recarregar)
+      expect(res.json).toHaveBeenCalledWith({
+        message: "Solicitação aprovada",
+        resposta: 'Sua solicitação de alteração do formulário "Disponibilidade 2027/1" foi aprovada. Você já pode reenviar a resposta.',
+      });
     });
 
     test("faz 4 gravações, na ordem: pedido, resposta, notificação, auditoria", async () => {
@@ -1542,7 +1659,7 @@ describe("decidirSolicitacaoFormulario", () => {
       const res = await decidir({ decisao: "REJEITADA", resposta: "Fora do prazo" });
 
       expect(res.status).not.toHaveBeenCalled();
-      expect(res.json).toHaveBeenCalledWith({ message: "Solicitação recusada" });
+      expect(res.json).toHaveBeenCalledWith({ message: "Solicitação recusada", resposta: "Fora do prazo" });
     });
 
     test("faz 3 gravações, na ordem: pedido, notificação, auditoria (a resposta do professor não é liberada)", async () => {
@@ -1577,6 +1694,16 @@ describe("decidirSolicitacaoFormulario", () => {
         "Fora do prazo",
         9,
       ]);
+    });
+
+    test("recusar sem texto: notificação e resposta com a mensagem padrão de recusa", async () => {
+      bancoOk();
+
+      const res = await decidir({ decisao: "REJEITADA" });
+
+      const padrao = 'Sua solicitação de alteração do formulário "Disponibilidade 2027/1" foi recusada.';
+      expect(conexao.query.mock.calls[1][1][2]).toBe(padrao);
+      expect(res.json).toHaveBeenCalledWith({ message: "Solicitação recusada", resposta: padrao });
     });
 
     test("auditoria registra a decisão REJEITADA", async () => {
@@ -1690,6 +1817,121 @@ describe("decidirSolicitacaoFormulario", () => {
 // =====================================================================
 // 8. alterarStatusConta (CU-008, RN-01)
 // =====================================================================
+describe("marcarSolicitacaoHorarioComoLida", () => {
+  const params = { idSolicitacao: "21" };
+
+  async function marcar(body: any = {}, res = criarRes(), idParams: any = params) {
+    await marcarSolicitacaoHorarioComoLida(criarReq(idParams, body), res);
+    return res;
+  }
+
+  // Banco: o pedido é do administrador, ainda não foi lido e o UPDATE grava
+  function bancoOk() {
+    query.mockResolvedValueOnce([[{ data_leitura: null }]]).mockResolvedValueOnce([{ affectedRows: 1 }]);
+  }
+
+  describe("validação", () => {
+    test.each([
+      ["número", 5],
+      ["objeto", { a: 1 }],
+      ["lista", ["a"]],
+    ])("resposta que não é texto (%s): 400 e nenhuma consulta", async (_nome, resposta) => {
+      const res = await marcar({ resposta });
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({ error: "A resposta deve ser um texto" });
+      expect(query).not.toHaveBeenCalled();
+    });
+
+    test("resposta com 501 caracteres: 400", async () => {
+      const res = await marcar({ resposta: "a".repeat(501) });
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({ error: "A resposta deve ter no máximo 500 caracteres" });
+      expect(query).not.toHaveBeenCalled();
+    });
+
+    test("id do pedido inválido: 404 sem consultar o banco", async () => {
+      const res = await marcar({}, criarRes(), { idSolicitacao: "abc" });
+
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(query).not.toHaveBeenCalled();
+    });
+  });
+
+  test("pedido inexistente ou sobre geração de outro administrador (RN-06): 404 e não grava", async () => {
+    query.mockResolvedValueOnce([[]]);
+
+    const res = await marcar({}, criarRes(42));
+
+    expect(query.mock.calls[0][1]).toEqual([21, 42]);
+    expect(sqlDe(query, 0)).toContain("g.id_admin = ?");
+    expect(res.status).toHaveBeenCalledWith(404);
+    expect(res.json).toHaveBeenCalledWith({ error: "Solicitação não encontrada" });
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  test("marca como lido, com a resposta sem os espaços das pontas", async () => {
+    bancoOk();
+
+    const res = await marcar({ resposta: "  Vou ajustar  " });
+
+    expect(sqlDe(query, 1)).toContain("SET data_leitura = NOW(), resposta = ?");
+    expect(query.mock.calls[1][1]).toEqual(["Vou ajustar", 21]);
+    expect(res.status).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith({ message: "Solicitação marcada como lida" });
+  });
+
+  test.each([
+    ["ausente", {}],
+    ["vazia", { resposta: "" }],
+    ["só espaços", { resposta: "   " }],
+    ["nula", { resposta: null }],
+  ])("resposta %s é opcional: grava NULL", async (_nome, body) => {
+    bancoOk();
+
+    await marcar(body);
+
+    expect(query.mock.calls[1][1]).toEqual([null, 21]);
+  });
+
+  test("o UPDATE só grava o que ainda não foi lido (dois cliques ao mesmo tempo)", async () => {
+    bancoOk();
+
+    await marcar();
+
+    expect(sqlDe(query, 1)).toContain("AND data_leitura IS NULL");
+  });
+
+  test("pedido já lido: 409", async () => {
+    query.mockResolvedValueOnce([[{ data_leitura: "2026-12-05T10:00:00.000Z" }]]).mockResolvedValueOnce([{ affectedRows: 0 }]);
+
+    const res = await marcar();
+
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(res.json).toHaveBeenCalledWith({ error: "Esta solicitação já foi lida" });
+  });
+
+  test("lido por outro clique entre a consulta e o UPDATE: 409", async () => {
+    query.mockResolvedValueOnce([[{ data_leitura: null }]]).mockResolvedValueOnce([{ affectedRows: 0 }]);
+
+    const res = await marcar();
+
+    expect(res.status).toHaveBeenCalledWith(409);
+  });
+
+  test("erro no banco: 500 e registra no console", async () => {
+    const falha = new Error("banco caiu");
+    query.mockRejectedValueOnce(falha);
+
+    const res = await marcar();
+
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.json).toHaveBeenCalledWith({ error: "Erro interno ao marcar a solicitação como lida" });
+    expect(erroConsole).toHaveBeenCalledWith("Erro ao marcar solicitação como lida:", falha);
+  });
+});
+
 describe("alterarStatusConta", () => {
   const params = { idProfessor: "9" };
 

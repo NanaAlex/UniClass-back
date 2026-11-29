@@ -512,6 +512,7 @@ describe("solicitarAlteracaoHorario", () => {
       expect(sql).toContain("FROM solicitacao_alteracao_horario");
       expect(sql).toContain("id_aula <=> ?"); // compara certo também quando a aula é nula
       expect(sql).toContain("status = 'PENDENTE'");
+      expect(sql).toContain("data_leitura IS NULL"); // pedido já lido pelo admin não bloqueia um novo
       expect(parametros).toEqual([ID_PROFESSOR, 3, 12]);
     });
 
@@ -696,6 +697,32 @@ describe("listarSolicitacoesHorario", () => {
         },
       ],
     });
+  });
+
+  test("busca a leitura e a resposta do admin (RF 9.5)", async () => {
+    query.mockResolvedValueOnce([[]]);
+
+    await listarSolicitacoesHorario(criarReq(), criarRes());
+
+    const sql = query.mock.calls[0][0];
+    expect(sql).toContain("sh.data_leitura");
+    expect(sql).toContain("sh.resposta");
+  });
+
+  test("pedido lido: devolve dataLeitura e a resposta do admin; não lido: os dois null", async () => {
+    query.mockResolvedValueOnce([[
+      linhaComAula(1, { data_leitura: "2026-11-12T10:00:00.000Z", resposta: "Vou ajustar na próxima prévia" }),
+      linhaComAula(2, { data_leitura: null, resposta: null }),
+    ]]);
+    const res = criarRes();
+
+    await listarSolicitacoesHorario(criarReq(), res);
+
+    const [lido, naoLido] = res.json.mock.calls[0][0].solicitacoes;
+    expect(lido.dataLeitura).toBe("2026-11-12T10:00:00.000Z");
+    expect(lido.resposta).toBe("Vou ajustar na próxima prévia");
+    expect(naoLido.dataLeitura).toBeNull();
+    expect(naoLido.resposta).toBeNull();
   });
 
   test("id_aula 0 não é 'sem aula': só o nulo vira aula null", async () => {
