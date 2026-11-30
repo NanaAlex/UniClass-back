@@ -444,7 +444,9 @@ describe("dadosDoFormulario", () => {
     expect(query).toHaveBeenCalledTimes(4);
     expect(query.mock.calls[1][1]).toEqual([77]);
     expect(query.mock.calls[2][1]).toEqual([77]);
-    expect(query.mock.calls[3][1]).toEqual([77]);
+    // Matérias (merge com a branch do Prolog, RN-15/RN-36): id_admin e o semestre do formulário,
+    // duas vezes; formulário sem semestre (o de hoje) = todos os semestres ativos do administrador
+    expect(query.mock.calls[3][1]).toEqual([77, undefined, undefined]);
     expect(sqlDe(query, 1)).toContain("FROM dia_letivo");
     expect(sqlDe(query, 2)).toContain("FROM slot_aula s");
     expect(sqlDe(query, 3)).toContain("FROM materia m");
@@ -458,7 +460,11 @@ describe("dadosDoFormulario", () => {
     const sql = sqlDe(query, 3);
     expect(sql).toContain("s.id_admin = ?");
     expect(sql).toContain("m.ativo = TRUE");
-    expect(sql).not.toContain("id_semestre = ?");
+    // Merge com a branch do Prolog (RN-15/RN-36): só semestres ativos; o formulário sem semestre
+    // (o de hoje) passa pelo "? IS NULL" e alcança todos os semestres do administrador
+    expect(sql).toContain("s.ativo = TRUE");
+    expect(sql).toContain("? IS NULL OR m.id_semestre = ?");
+    expect(query.mock.calls[3][1].slice(1)).toEqual([undefined, undefined]);
   });
 
   test("monta a resposta completa: formulário, dias, aulas e matérias", async () => {
@@ -920,7 +926,8 @@ describe("enviarResposta", () => {
       expect(query).toHaveBeenCalledTimes(5);
       expect(query.mock.calls[2][1]).toEqual([77]);
       expect(query.mock.calls[3][1]).toEqual([77]);
-      expect(query.mock.calls[4][1]).toEqual([77]);
+      // Matérias válidas (merge com a branch do Prolog, RN-15/RN-36): id_admin e o semestre do formulário (null = todos)
+      expect(query.mock.calls[4][1]).toEqual([77, null, null]);
       expect(sqlDe(query, 2)).toContain("FROM dia_letivo");
       expect(sqlDe(query, 3)).toContain("FROM slot_aula s");
       expect(sqlDe(query, 4)).toContain("FROM materia m");
@@ -1015,6 +1022,9 @@ describe("enviarResposta", () => {
       expect(res.status).toHaveBeenCalledWith(201);
     });
 
+    // Merge com a branch do Prolog (RN-17, RN-22, CA-27): o dia/turno com aula marcada exige a sua
+    // nota; uma nota de outro dia (sem aulas marcadas) continua aceita. A versão anterior deste teste
+    // enviava o dia 1 marcado sem nota e esperava 201, o que a CA-27 proíbe.
     test("a preferência de turno pode ser de um dia de turno diferente das aulas marcadas", async () => {
       bancoAteATransacao();
       conexaoOk();
@@ -1022,7 +1032,7 @@ describe("enviarResposta", () => {
       const res = await enviar(
         corpoValido({
           disponibilidades: [{ idDiaLetivo: 1, idSlot: 10, disponivel: true }],
-          preferenciasTurno: [{ idDiaLetivo: 2, nota: 2 }],
+          preferenciasTurno: [{ idDiaLetivo: 1, nota: 4 }, { idDiaLetivo: 2, nota: 2 }],
         })
       );
 

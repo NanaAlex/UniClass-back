@@ -11,7 +11,11 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "lint": "eslint src/**/*.ts",
-    "test": "vitest run"
+    "test": "vitest run --dir testes",
+    "test:motor": "node --require ./tests/registrar.js --test --test-concurrency=1 \"tests/**/*.test.ts\"",
+    "test:prolog": "swipl -g run_tests -t halt prolog/testes/testes_alocacao.pl",
+    "typecheck": "tsc --noEmit -p . && tsc -p tests/tsconfig.json",
+    "bench": "ts-node -P tests/tsconfig.json scripts/benchmark.ts"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
