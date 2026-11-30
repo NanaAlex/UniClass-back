@@ -4,6 +4,7 @@ import dotenv         from 'dotenv';
 import rotasAuto      from './routes/authRoutes';
 import rotasProfessor from './routes/professorRoutes';
 import rotasAdmin     from './routes/adminRoutes';
+import { saude }      from './controllers/saudeController';
 
 dotenv.config();
 
@@ -24,6 +25,9 @@ aplicacao.use(express.json());
 aplicacao.get('/', (req, resp) => {
   resp.json({ message: 'API está rodando' });
 });
+
+// Saúde real das dependências críticas: banco e motor Prolog (RN-72, CA-199)
+aplicacao.get('/api/saude', saude);
 
 aplicacao.use('/auth', rotasAuto);
 aplicacao.use('/professor', rotasProfessor);
