@@ -193,23 +193,31 @@ No `.env`, escreva os comentários sempre em linha separada, nunca depois do val
 
 **E-mails sem SMTP:** se `SMTP_HOST` ficar vazio, os e-mails vão para uma caixa de teste do [Ethereal](https://ethereal.email/). Eles não chegam de verdade: o link para ver cada e-mail aparece no terminal onde o back está rodando. Esse modo precisa de internet.
 
-## Deploy (Azure App Service)
+## Deploy (Azure App Service com Docker)
 
-A API roda no Azure App Service e usa o mesmo Flexible Server do banco.
+A API roda no Azure App Service como **container**: a imagem do `Dockerfile` tem o Node 22, o SWI-Prolog (motor de geração do horário) e a pasta `prolog/`. Ela fica no GitHub Container Registry (`ghcr.io/nanaalex/uniclass-back`) e usa o mesmo Flexible Server do banco.
 
-1. **Banco de produção:** crie um banco separado do de desenvolvimento (ex.: `staggy_prod`) no mesmo servidor. Para criar as tabelas, rode o `database/schemas.sql` trocando `staggy_dev` por `staggy_prod` nas duas primeiras linhas. ⚠️ Confira o nome antes de executar.
+1. **Banco de produção:** crie um banco separado do de desenvolvimento (ex.: `staggy_prod`) no mesmo servidor. Para criar as tabelas, rode o `database/schemas.sql` trocando `staggy_dev` por `staggy_prod` nas duas primeiras linhas. ⚠️ Confira o nome antes de executar. Num banco que já existe, rode as migrations que faltam, na ordem (a `005` cria as tabelas do motor).
 2. **Firewall do banco:** no Flexible Server, em *Rede*, marque "Permitir acesso público de qualquer serviço do Azure".
-3. **App Service:** crie um Web App Linux com **Node 22 LTS**, na mesma região do banco. Use o plano **B1** ou superior com **Always On** ligado, porque a agenda dos formulários (`iniciarAgendaFormularios`) roda dentro do processo e para quando o app hiberna. O plano F1 hiberna.
+3. **App Service:** crie um Aplicativo Web com **Publicar: Contêiner** e **Linux**, na mesma região do banco. Na aba *Contêiner*, escolha *Outro registro de contêiner*, acesso *Público*, servidor `https://ghcr.io` e imagem `nanaalex/uniclass-back:latest`. Use o plano **B1** ou superior com **Always On** ligado, porque a agenda dos formulários (`iniciarAgendaFormularios`) roda dentro do processo e para quando o app hiberna. O plano F1 hiberna.
 4. **Configuração do App Service:**
-   - *Variáveis de ambiente*: `DB_HOST`, `DB_USER`, `DB_PASS`, `DB_NAME=staggy_prod`, `DB_SSL=true`, `APP_URL` (URL do front), `CORS_ORIGINS` (URL do front) e as `SMTP_*`. Não defina `PORT`, porque o Azure define sozinho.
-   - *Configuração geral > Comando de inicialização*: `npm start`.
-5. **GitHub Actions:** o workflow `.github/workflows/deploy-azure.yml` publica a cada push na `main`, ou manualmente pela aba *Actions*. Antes, cadastre no repositório (*Settings > Secrets and variables > Actions*):
+   - *Variáveis de ambiente*: `DB_HOST`, `DB_USER`, `DB_PASS`, `DB_NAME=staggy_prod`, `DB_SSL=true`, `APP_URL` (URL do front), `CORS_ORIGINS` (URL do front), as `SMTP_*` e **`WEBSITES_PORT=8080`** (a porta em que o container responde). Não defina `SWIPL_PATH`: na imagem, o `swipl` já está no PATH.
+   - *Monitoramento > Verificação de integridade*: caminho **`/api/saude`**. O Azure reinicia o container se o banco ou o motor pararem de responder.
+5. **GitHub Actions:** o workflow `.github/workflows/deploy-azure.yml` roda a cada push na `main`, ou manualmente pela aba *Actions*. Ele monta a imagem, roda os testes do motor Prolog dentro dela, envia para o `ghcr.io` e publica no App Service. Antes, cadastre no repositório (*Settings > Secrets and variables > Actions*):
    - a variável `AZURE_WEBAPP_NAME`, com o nome do App Service;
    - o secret `AZURE_WEBAPP_PUBLISH_PROFILE`, com o conteúdo do perfil de publicação (*Visão geral > Baixar perfil de publicação*). Se o download estiver bloqueado, ative *Configuração > Credenciais de publicação básica do SCM*.
+6. **Imagem pública:** depois da primeira execução do workflow, abra *github.com/NanaAlex > Packages > uniclass-back > Package settings* e mude a visibilidade para **Public**. Sem isso, o Azure não consegue baixar a imagem.
 
-Para testar, acesse a URL do App Service: a rota `/` responde `{"message":"API está rodando"}`.
+Para testar, acesse `/api/saude` na URL do App Service: a resposta deve ter o banco e `motor_prolog` disponíveis. Os erros aparecem em *Monitoramento > Fluxo de log*.
 
-⚠️ **Geração do horário no deploy (pendente):** o motor precisa do SWI-Prolog no servidor (no PATH ou em `SWIPL_PATH`) e da pasta `prolog/`, que ele procura ao lado de `dist/`. O workflow atual empacota só `dist`, `node_modules`, `package.json` e `package-lock.json`, e os passos acima não instalam o SWI-Prolog. Até isso ser resolvido, a geração não roda no App Service, e sem o SWI-Prolog a rota `/api/saude` responde 503 com `motor_prolog: indisponivel`.
+**Testar a imagem localmente** (precisa do [Docker Desktop](https://www.docker.com/products/docker-desktop/)):
+
+```bash
+docker build -t staggy-api .
+docker run --rm -p 8080:8080 --env-file .env staggy-api
+# outro terminal: http://localhost:8080/api/saude
+docker run --rm --entrypoint swipl staggy-api -g run_tests -t halt prolog/testes/testes_alocacao.pl
+```
 
 ## 🔧 Solução de problemas
 
