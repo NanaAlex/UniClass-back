@@ -1,8 +1,13 @@
-# Deploy da API no Azure App Service (Linux, Node 22).
+# Deploy da API no Azure App Service (Linux, container com Node 22 + SWI-Prolog).
+# Monta a imagem do Dockerfile, roda os testes do motor Prolog dentro dela,
+# envia para o GitHub Container Registry (ghcr.io) e publica no App Service.
+#
 # Configuração necessária no GitHub (Settings > Secrets and variables > Actions):
-#   - Variable AZURE_WEBAPP_NAME: nome do App Service
+#   - Variable AZURE_WEBAPP_NAME: nome do App Service (criado com "Publicar: Contêiner")
 #   - Secret   AZURE_WEBAPP_PUBLISH_PROFILE: conteúdo do perfil de publicação
 #     (portal do App Service > Visão geral > Baixar perfil de publicação)
+# Depois do primeiro envio, deixe o pacote "uniclass-back" público
+# (github.com/NanaAlex > Packages > uniclass-back > Package settings), para o Azure baixar a imagem.
 name: Deploy API no Azure
 
 on:
@@ -10,31 +15,41 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # O ghcr.io só aceita nomes em minúsculas
+  IMAGEM: ghcr.io/nanaalex/uniclass-back
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Montar a imagem
+        run: docker build -t "$IMAGEM:${{ github.sha }}" -t "$IMAGEM:latest" .
+
+      - name: Testar o motor Prolog dentro da imagem
+        run: docker run --rm --entrypoint swipl "$IMAGEM:${{ github.sha }}" -g run_tests -t halt prolog/testes/testes_alocacao.pl
+
+      - name: Entrar no GitHub Container Registry
+        uses: docker/login-action@v3
         with:
-          node-version: 22
-          cache: npm
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Instalar dependências e compilar
+      - name: Enviar a imagem
         run: |
-          npm ci
-          npm run build
-
-      - name: Remover dependências de desenvolvimento
-        run: npm prune --omit=dev
-
-      - name: Empacotar
-        run: zip -r -q app.zip dist node_modules package.json package-lock.json
+          docker push "$IMAGEM:${{ github.sha }}"
+          docker push "$IMAGEM:latest"
 
       - name: Publicar no App Service
         uses: azure/webapps-deploy@v3
         with:
           app-name: ${{ vars.AZURE_WEBAPP_NAME }}
           publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
-          package: app.zip
+          images: ${{ env.IMAGEM }}:${{ github.sha }}
